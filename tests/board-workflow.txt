@@ -1,0 +1,45 @@
+size 1440 800
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init board-proj --defaults >/dev/null && backlog task create --status='To Do' --description='Initial details' -- 'Seed task' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "board-proj"
+plugins expect "Seed task"
+
+# Open detail drawer and close it.
+key Enter
+plugins expect "Initial details"
+key Escape
+
+# Create a task from the board UI and verify it persists.
+key n
+plugins expect "New task"
+type "Created from Tern"
+key Enter
+expect-node "[data-role='backlog-column']"
+plugins expect "Created from Tern"
+
+# Open and cancel the keyboard move picker.
+key m
+plugins expect "Move TASK-"
+key Escape
+expect-node "[data-role='backlog-column']"
+
+# Resize narrow and verify compact status tabs mount.
+size 640 700
+expect-node "[data-role='backlog-status-tabs']"
+
+# External edit should appear via the 10-second background poll.
+size 1440 800
+focus left
+run "backlog --project . task create --status='To Do' -- 'External poll task' >/dev/null" done
+focus right
+wait 11000
+plugins expect "External poll task"
+
+# Reorder Seed task down within the same column using Shift+Down and verify persisted ordinal order.
+key Shift+Down
+wait 1500
+focus left
+run "backlog --project . task list --json | node -e 'const ids=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")).tasks.filter(t=>t.status===\"To Do\").map(t=>t.id); if (ids[0] !== \"TASK-2\" || ids[1] !== \"TASK-1\") throw new Error(\"unexpected order: \" + JSON.stringify(ids)); console.log(\"REORDER_OK\")'" done
+expect "REORDER_OK"

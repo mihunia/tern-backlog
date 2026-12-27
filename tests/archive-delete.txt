@@ -1,0 +1,43 @@
+size 960 720
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init arch-ui --defaults >/dev/null && backlog task create --status='To Do' -- 'Archive target' >/dev/null && backlog task create --status='Done' -- 'Delete target' >/dev/null && backlog task create --status='To Do' -- 'Race target' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Archive target"
+
+# Archive the first task via inline confirmation.
+key Enter
+plugins expect "Actions"
+click "[data-id*='archive-task']"
+plugins expect "Confirm archive"
+click "[data-id*='confirm-archive-btn']"
+expect-node "[data-role='backlog-column']"
+plugins expect "2 tasks"
+
+# Move to Done column and delete the completed task via inline confirmation.
+key Right
+key Right
+key Enter
+plugins expect "Actions"
+click "[data-id*='delete-task']"
+plugins expect "Completed history will be permanently removed."
+click "[data-id*='confirm-delete-btn']"
+expect-node "[data-role='backlog-column']"
+plugins expect "1 task"
+
+# Open delete confirmation for an unfinished task, complete it externally, and verify deletion aborts without --force.
+key Left
+key Left
+key Enter
+plugins expect "Race target"
+plugins expect "Actions"
+click "[data-id*='delete-task']"
+plugins expect "Confirm delete"
+focus left
+run "backlog --project . task edit TASK-3 --status=Done >/dev/null" done
+focus right
+click "[data-id*='confirm-delete-btn']"
+plugins expect "moved to Done after you opened confirmation"
+key Escape
+plugins expect "1 task"
+plugins expect "Race target"

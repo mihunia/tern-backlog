@@ -1,0 +1,41 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init lf-ui --defaults >/dev/null && backlog task create --status='To Do' --priority=high --type=task --label=core -- 'Foundation' >/dev/null && backlog task create --status='To Do' --dep=TASK-1 --type=feature -- 'Build UI' >/dev/null && backlog task create --status='In Progress' --dep=TASK-2 -- 'Ship app' >/dev/null && backlog task create --status='To Do' -- 'Old draft' >/dev/null && backlog task archive TASK-4 >/dev/null && backlog task create --status='Done' -- 'Finished item' >/dev/null && backlog task archive TASK-5 >/dev/null && backlog task create --status='To Do' -- 'Write docs' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Foundation"
+zoom
+
+# Switch to List view and verify Active status groups, Completed tab, and Archived tab.
+click "[data-id*='view-list']"
+plugins expect "Active"
+plugins expect "Completed"
+plugins expect "Archived"
+plugins expect "Foundation"
+plugins expect "Ship app"
+shot list-view
+
+click "[data-id*='scope-completed']"
+plugins expect "Finished item"
+
+click "[data-id*='scope-archived']"
+plugins expect "Old draft"
+
+# Switch to Flow view and verify chain stages (Now -> 1 step away -> 2 steps away), Independent tasks, and Recommended footer.
+click "[data-id*='view-flow']"
+plugins expect "2 Ready"
+plugins expect "1 In progress"
+plugins expect "1 Waiting"
+plugins expect "Now"
+plugins expect "1 step away"
+plugins expect "2 steps away"
+plugins expect "Independent tasks"
+plugins expect "Write docs"
+plugins expect "Recommended · Makes TASK-2 ready"
+plugins expect "Foundation"
+plugins expect "Build UI"
+plugins expect "Ship app"
+shot flow-view
+
+click "[data-role='backlog-flow-footer']"
+expect-node "[data-role='backlog-detail-drawer']"

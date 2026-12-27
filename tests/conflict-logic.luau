@@ -1,0 +1,458 @@
+local merge = require("../src/backlog-merge")
+local session = require("../src/backlog-session")
+local data = require("../src/backlog-data")
+local draft_input = require("../src/text-draft")
+local forms = require("../src/backlog-form")
+local filters = require("../src/backlog-filter")
+local writes = require("../src/backlog-write")
+local ms_helpers = require("../src/backlog-milestone")
+local flow = require("../src/backlog-flow")
+
+local function check(key, base, draft, saved, previous_conflict, expected, conflict)
+	local value, has_conflict = merge.field(key, base, draft, saved, previous_conflict)
+	assert(value == expected and has_conflict == conflict, key .. ": unexpected merge result")
+end
+
+check("title", "A", "A", "B", nil, "B", false)
+check("title", "A", "B", "A", nil, "B", false)
+check("description", "A", "B", "B", nil, "B", false)
+check("description", "A", "  B  ", "B", nil, "B", false)
+check("description", "A", "B", "C", nil, "B", true)
+check("description", "C", "B", "C", true, "B", true)
+check("status", "To Do", "Done", "In Progress", nil, "Done", true)
+check("labels", "base", "base, mine", "base, theirs", nil, "base, theirs, mine", false)
+check("labels", "base", "base\nmine", "base, theirs", nil, "base, theirs, mine", false)
+check("labels", "base", "", "base, theirs", nil, "", true)
+check("assignees", "@a", "@a, @mine", "@a, @theirs", nil, "@a, @theirs, @mine", false)
+check("dependencies", "t-1", "t-1, t-2", "t-1, t-3", nil, "t-1, t-3, t-2", false)
+check("dependencies", "", "1", "TASK-1", nil, "TASK-1", false)
+check("dependencies", "", "1", "TASK-001", nil, "TASK-001", false)
+check("dependencies", "", "1.1", "TASK-1.1", nil, "TASK-1.1", false)
+check("dependencies", "", "1.1", "TASK-001.1", nil, "TASK-001.1", false)
+check("dependencies", "", "1.2.3", "TASK-1.2.3", nil, "TASK-1.2.3", false)
+check("dependencies", "TASK-1", "TASK-1, 1.1", "TASK-1, TASK-1.2", nil, "TASK-1, TASK-1.2, TASK-1.1", false)
+check("dependencies", "TASK-1", "TASK-1, 2", "TASK-1, TASK-3", nil, "TASK-1, TASK-3, TASK-2", false)
+check("acceptanceCriteria", "", "Plain criterion", "- [ ] Plain criterion", nil, "- [ ] Plain criterion", false)
+check("definitionOfDone", "", "[X] Done", "- [x] Done", nil, "- [x] Done", false)
+check("references", "a", "a\nmine", "a\ntheirs", nil, "a\ntheirs\nmine", false)
+check("references", "a", "", "a\ntheirs", nil, "", true)
+check("priority", "low", "High", "high", nil, "high", false)
+
+local milestones = [[{"schemaVersion":2,"kind":"milestone-list","milestones":[
+	{"id":"m-0","title":"Release candidate"},{"id":"m-1","title":"Later"}
+]}]]
+local milestone = data.milestone_id(milestones, "release candidate")
+assert(milestone == "m-0")
+assert(data.milestone_id(milestones, "M-1") == "m-1")
+local missing, problem = data.milestone_id(milestones, "free-form")
+assert(missing == nil and problem == nil)
+check("milestone", "", milestone, "m-0", nil, "m-0", false)
+check("milestone", "", milestone, "m-1", nil, "m-0", true)
+
+local parsed_statuses = data.statuses_array({ " To Do ", "In Progress", "Done" })
+assert(parsed_statuses and #parsed_statuses == 3 and parsed_statuses[1] == "To Do")
+assert(data.statuses_array({ "To Do", "to do" }) == nil)
+assert(data.statuses_array({}) == nil)
+
+-- Multiline cursor must not land inside a UTF-16 surrogate pair.
+local draft = { text = "abc\n😀d", cursor = 1 }
+assert(draft_input.key(draft, { name = "down" }, true))
+assert(draft.cursor == 4) -- before 😀 (starts[2] = 4, not 5)
+assert(draft_input.key(draft, { name = "right" }, true))
+assert(draft.cursor == 6) -- after 😀
+
+local attempt = session.append_attempt({ { text = "Same comment" } }, "Same comment")
+assert(not session.new_matching_record({ { text = "Same comment" } }, attempt))
+assert(session.new_matching_record({ { text = "Same comment" }, { text = "Same comment" } }, attempt))
+assert(session.awaiting_details("refreshing"))
+assert(session.awaiting_details("refresh-failed"))
+assert(not session.awaiting_details("editing"))
+
+-- Form helpers: checklist replacement, DoD follow-up checks, takeover revision, and options.
+local parsed_ac = forms.parse_checklist("- [x] Done item\n[ ] Open item\nPlain item")
+assert(#parsed_ac == 3 and parsed_ac[1].checked and not parsed_ac[2].checked and not parsed_ac[3].checked)
+assert(forms.takeover_revision("Use --take-over=rev-42.") == "rev-42")
+assert(forms.takeover_revision("Use --take-over <abc123>") == "abc123")
+assert(forms.takeover_revision("Use --take-over=<revision>") == nil)
+
+local sample_task = {
+	id = "TASK-1",
+	title = "Original",
+	status = "To Do",
+	priority = "high",
+	dependencies = {},
+	acceptanceCriteria = { { text = "Old AC", checked = false } },
+	definitionOfDone = { { text = "Old DoD", checked = false } },
+}
+local edit_form = forms.new_form("edit", "To Do", sample_task, { "To Do", "Done" })
+forms.replace_value(edit_form, "priority", "High")
+forms.replace_value(edit_form, "acceptanceCriteria", "- [x] New AC")
+forms.replace_value(edit_form, "definitionOfDone", "- [x] New DoD")
+local opts, err, follow_up = forms.edit_options(edit_form)
+assert(opts and err == nil)
+assert(table.find(opts, "--remove-ac=1") and table.find(opts, "--ac=New AC") and table.find(opts, "--check-ac=1"))
+assert(not table.find(opts, "--priority=High")) -- case-insensitive unchanged priority
+assert(table.find(opts, "--remove-dod=1") and table.find(opts, "--dod=New DoD"))
+assert(follow_up and #follow_up == 1 and follow_up[1] == "--check-dod=1")
+
+local extended = forms.with_current_option({ "High", "Medium", "Low" }, "urgent")
+assert(#extended == 4 and extended[4] == "urgent")
+
+-- Takeover confirmation keeps revision across unchanged pre-save refresh, clears when saved changes.
+local takeover_form = forms.new_form("edit", "To Do", sample_task, { "To Do", "Done" })
+takeover_form.takeover_revision = "rev-42"
+forms.merge_refresh(takeover_form, {
+	id = "TASK-1",
+	title = "Original",
+	status = "To Do",
+	priority = "HIGH",
+	dependencies = {},
+	acceptanceCriteria = { { text = "Old AC", checked = false } },
+	definitionOfDone = { { text = "Old DoD", checked = false } },
+})
+assert(takeover_form.takeover_revision == "rev-42", "unchanged pre-save refresh must preserve takeover_revision")
+forms.merge_refresh(takeover_form, {
+	id = "TASK-1",
+	title = "Changed externally",
+	status = "To Do",
+	priority = "high",
+	dependencies = {},
+	acceptanceCriteria = { { text = "Old AC", checked = false } },
+	definitionOfDone = { { text = "Old DoD", checked = false } },
+})
+assert(takeover_form.takeover_revision == nil, "changed task refresh must clear takeover_revision")
+
+-- Partial-save retry leaves the form conflict-free and sends only outstanding DoD check state.
+local partial_draft = forms.new_form("edit", "To Do", sample_task, { "To Do", "Done" })
+forms.replace_value(partial_draft, "definitionOfDone", "- [x] New DoD")
+forms.replace_value(partial_draft, "comment", "Already committed")
+-- Simulate step 1 committed (comment saved, DoD text replaced unchecked), step 2 failed:
+forms.replace_value(partial_draft, "comment", "")
+forms.merge_refresh(partial_draft, {
+	id = "TASK-1",
+	title = "Original",
+	status = "To Do",
+	priority = "high",
+	dependencies = {},
+	acceptanceCriteria = { { text = "Old AC", checked = false } },
+	definitionOfDone = { { text = "New DoD", checked = false } },
+}, true)
+assert(next(partial_draft.conflicts) == nil, "partial DoD save must not trigger a false conflict")
+local retry_opts, retry_err, retry_follow_up = forms.edit_options(partial_draft)
+assert(retry_opts and retry_err == nil and retry_follow_up == nil)
+assert(#retry_opts == 1 and retry_opts[1] == "--check-dod=1")
+
+-- Delayed refresh path (when task view failed right after follow-up error) must also stay conflict-free.
+local delayed_draft = forms.new_form("edit", "To Do", sample_task, { "To Do", "Done" })
+forms.replace_value(delayed_draft, "definitionOfDone", "- [x] New DoD")
+delayed_draft.partial_dod_pending = true
+forms.merge_refresh(delayed_draft, {
+	id = "TASK-1",
+	title = "Original",
+	status = "To Do",
+	priority = "high",
+	dependencies = {},
+	acceptanceCriteria = { { text = "Old AC", checked = false } },
+	definitionOfDone = { { text = "New DoD", checked = false } },
+})
+assert(not delayed_draft.partial_dod_pending)
+assert(next(delayed_draft.conflicts) == nil, "delayed partial DoD refresh must not trigger a false conflict")
+local delayed_opts = forms.edit_options(delayed_draft)
+assert(delayed_opts and #delayed_opts == 1 and delayed_opts[1] == "--check-dod=1")
+
+-- Normalized fields (including subtask dependency 1.1 -> TASK-1.1) do not produce conflicts after save.
+local norm_form = forms.new_form("edit", "To Do", {
+	id = "TASK-2",
+	title = "Norm",
+	status = "To Do",
+	description = "",
+	dependencies = {},
+	acceptanceCriteria = {},
+	definitionOfDone = {},
+}, { "To Do", "Done" })
+forms.replace_value(norm_form, "description", "  trimmed text  ")
+forms.replace_value(norm_form, "dependencies", "1, 1.1")
+forms.replace_value(norm_form, "acceptanceCriteria", "Plain criterion")
+forms.merge_refresh(norm_form, {
+	id = "TASK-2",
+	title = "Norm",
+	status = "To Do",
+	description = "trimmed text",
+	dependencies = { "TASK-1", "TASK-1.1" },
+	acceptanceCriteria = { { text = "Plain criterion", checked = false } },
+	definitionOfDone = {},
+})
+local after_save_opts = forms.edit_options(norm_form)
+assert(after_save_opts and #after_save_opts == 0 and next(norm_form.conflicts) == nil)
+
+-- Search & filter helpers.
+local filter_tasks_sample = {
+	{ id = "TASK-1", title = "Network rebalance", status = "To Do", type = "task", priority = "high", labels = { "net" }, assignees = { "@alice" }, milestone = "M1", isReady = true },
+	{ id = "TASK-2", title = "UI polish", status = "In Progress", type = "enhancement", priority = "low", labels = { "ui" }, assignees = {}, milestone = nil, isReady = false },
+	{ id = "TASK-3", title = "Safe mode bug", status = "Done", type = "bug", priority = "high", labels = { "net", "bug" }, assignees = { "@bob" }, milestone = "M1", isReady = false },
+}
+local f = filters.empty()
+assert(not filters.is_active(f))
+assert(#filters.filter_tasks(filter_tasks_sample, f) == 3)
+f.query = "network"
+assert(filters.is_active(f) and #filters.filter_tasks(filter_tasks_sample, f) == 1)
+filters.reset(f)
+f.ready_only = true
+assert(#filters.filter_tasks(filter_tasks_sample, f) == 1)
+filters.reset(f)
+f.exclude_status = "Done"
+f.label = "net"
+assert(filters.dropdown_count(f) == 2)
+local matched = filters.filter_tasks(filter_tasks_sample, f)
+assert(#matched == 1 and matched[1].id == "TASK-1")
+filters.reset(f)
+f.assignee = "__unassigned__"
+local unassigned = filters.filter_tasks(filter_tasks_sample, f)
+assert(#unassigned == 1 and unassigned[1].id == "TASK-2")
+filters.reset(f)
+f.milestone = "__none__"
+local no_ms = filters.filter_tasks(filter_tasks_sample, f)
+assert(#no_ms == 1 and no_ms[1].id == "TASK-2")
+local built_opts = filters.build_options({ "To Do", "In Progress", "Done" }, filter_tasks_sample)
+assert(#built_opts.statuses == 4 and #built_opts.labels == 4 and #built_opts.milestones == 3)
+
+-- Archive/delete precondition checks prevent silent --force deletion after external status changes.
+do
+	local err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Keep", status = "To Do" },
+		{ id = "TASK-1", title = "Keep", delete = true, expected_status = "To Do", confirm_completed = false },
+		"Done"
+	)
+	assert(err == nil and completed == false, "unchanged unfinished delete should proceed without force")
+
+	err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Keep", status = "Done" },
+		{ id = "TASK-1", title = "Keep", delete = true, expected_status = "Done", confirm_completed = true },
+		"Done"
+	)
+	assert(err == nil and completed == true, "confirmed completed delete should proceed with force")
+
+	err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Keep", status = "Done" },
+		{ id = "TASK-1", title = "Keep", delete = true, expected_status = "To Do", confirm_completed = false },
+		"Done"
+	)
+	assert(err ~= nil and string.find(err, "moved to Done", 1, true) ~= nil and completed == false,
+		"externally completed task must require renewed confirmation before --force")
+
+	err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Keep", status = "done" },
+		{ id = "TASK-1", title = "Keep", delete = true },
+		"Done"
+	)
+	assert(err ~= nil and string.find(err, "completed", 1, true) ~= nil and completed == false,
+		"completed delete without confirm_completed must abort even without expected_status")
+
+	err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Keep", status = "In Progress" },
+		{ id = "TASK-1", title = "Keep", delete = true, expected_status = "To Do", confirm_completed = false },
+		"Done"
+	)
+	assert(err ~= nil and string.find(err, "status changed", 1, true) ~= nil and completed == false,
+		"any external status change must abort before archiving")
+
+	err, completed = writes.check_archive(
+		{ id = "TASK-1", title = "Renamed", status = "To Do" },
+		{ id = "TASK-1", title = "Keep", delete = false, expected_status = "To Do" },
+		"Done"
+	)
+	assert(err ~= nil and completed == false, "title mismatch must abort before archiving")
+end
+
+-- Same-column reorder planning uses minimal integer updates and rebalances only when needed.
+do
+	local function mk(id, ord)
+		return { id = id, title = id, status = "To Do", ordinal = ord }
+	end
+
+	-- Move between tasks with room -> single midpoint edit.
+	local updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000), mk("C", 3000) }, "C", "B", "before")
+	assert(err == nil and updates and #updates == 1 and updates[1].id == "C" and updates[1].ordinal == 1500,
+		"expected single midpoint update to 1500")
+
+	-- Move to top when first ordinal == 1000 -> single edit to 500.
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000), mk("C", 3000) }, "C", "A", "before")
+	assert(err == nil and updates and #updates == 1 and updates[1].id == "C" and updates[1].ordinal == 500,
+		"expected single top update to 500")
+
+	-- Move to bottom -> single edit to prev + 1000.
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000), mk("C", 3000) }, "A", "C", "after")
+	assert(err == nil and updates and #updates == 1 and updates[1].id == "A" and updates[1].ordinal == 4000,
+		"expected single bottom update to 4000")
+
+	-- Adjacent ordinals with no integer gap -> rebalance to clean 1000 steps (only changed tasks emitted).
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 1001), mk("C", 2000) }, "C", "A", "after")
+	assert(err == nil and updates and #updates == 1
+		and updates[1].id == "B" and updates[1].ordinal == 3000,
+		"expected minimal rebalance when no integer gap exists")
+
+	-- Equal ordinals -> rebalance cleanly (A=1000, C=2000 already match targets; only B moves to 3000).
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 1000), mk("C", 2000) }, "C", "B", "before")
+	assert(err == nil and updates and #updates == 1
+		and updates[1].id == "B" and updates[1].ordinal == 3000,
+		"expected rebalance on equal ordinals")
+
+	-- Top ordinal 0 -> rebalance cleanly so no negative ordinal is emitted (B already matches 1000; A moves to 2000).
+	updates, err = writes.plan_reorder({ mk("A", 0), mk("B", 1000) }, "B", "A", "before")
+	assert(err == nil and updates and #updates == 1
+		and updates[1].id == "A" and updates[1].ordinal == 2000,
+		"expected rebalance when top ordinal is 0")
+
+	-- Missing ordinals -> rebalance cleanly.
+	updates, err = writes.plan_reorder({ mk("A", nil), mk("B", nil) }, "B", "A", "before")
+	assert(err == nil and updates and #updates == 2
+		and updates[1].id == "B" and updates[1].ordinal == 1000
+		and updates[2].id == "A" and updates[2].ordinal == 2000,
+		"expected rebalance when ordinals are missing")
+
+	-- No-op when inserting at current position.
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000) }, "A", "B", "before")
+	assert(err == nil and updates and #updates == 0, "expected no-op reorder")
+
+	-- Stale task / anchor returns error.
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000) }, "MISSING", "A", "before")
+	assert(updates == nil and err ~= nil, "expected error for missing moved task")
+	updates, err = writes.plan_reorder({ mk("A", 1000), mk("B", 2000) }, "A", "MISSING", "after")
+	assert(updates == nil and err ~= nil, "expected error for missing anchor task")
+
+	-- Float ordinals parse validly from task-list JSON.
+	local parsed = data.tasks('{"schemaVersion":2,"kind":"task-list","tasks":[{"id":"TASK-1","title":"F","status":"To Do","ordinal":1250.5}]}')
+	assert(parsed ~= nil and #parsed == 1 and parsed[1].ordinal == 1250.5, "float ordinal should be accepted")
+end
+
+-- Milestone parsing, label resolution, grouping, validation, and filter matching.
+do
+	local active_ms = data.milestones('{"schemaVersion":2,"kind":"milestone-list","milestones":[{"id":"m-0","title":"Release 1.0","dueDate":"2026-06-01","total":2,"doneCount":1,"progress":50,"isCompleted":false}]}', false)
+	assert(active_ms ~= nil and #active_ms == 1 and active_ms[1].title == "Release 1.0" and active_ms[1].archived == false)
+	local archived_ms = data.milestones('{"schemaVersion":2,"kind":"milestone-list","milestones":[{"id":"m-1","title":"Old Beta","dueDate":null}]}', true)
+	assert(archived_ms ~= nil and #archived_ms == 1 and archived_ms[1].archived == true)
+	local labels = ms_helpers.label_map(active_ms, archived_ms)
+	assert(ms_helpers.display_label("m-0", labels) == "Release 1.0")
+	assert(ms_helpers.display_label("m-1", labels) == "Old Beta")
+	assert(ms_helpers.display_label("custom-ms", labels) == "custom-ms")
+
+	local sample_tasks = {
+		{ id = "TASK-1", title = "Ship v1", status = "To Do", milestone = "m-0" },
+		{ id = "TASK-2", title = "Setup CI", status = "Done", milestone = "m-0" },
+		{ id = "TASK-3", title = "Legacy item", status = "Done", milestone = "m-1" },
+		{ id = "TASK-4", title = "Freeform item", status = "To Do", milestone = "Spike" },
+		{ id = "TASK-5", title = "Unassigned ms", status = "To Do" },
+	}
+	local groups, arch_groups = ms_helpers.group_tasks(active_ms, archived_ms, sample_tasks, "")
+	assert(#groups == 3, "expected active + freeform + No milestone groups")
+	assert(groups[1].title == "Release 1.0" and #groups[1].tasks == 2 and groups[1].progress == 50)
+	assert(groups[2].title == "Spike" and groups[2].freeform == true and #groups[2].tasks == 1)
+	assert(groups[3].key == "none" and #groups[3].tasks == 1)
+	assert(#arch_groups == 1 and arch_groups[1].title == "Old Beta" and #arch_groups[1].tasks == 1)
+
+	local q_groups = ms_helpers.group_tasks(active_ms, archived_ms, sample_tasks, "release 1.0")
+	assert(#q_groups == 1 and q_groups[1].id == "m-0" and #q_groups[1].tasks == 2)
+
+	local mf = filters.empty()
+	mf.milestone = "m-0"
+	local matched = filters.filter_tasks(sample_tasks, mf, labels)
+	assert(#matched == 2)
+	local m_opts = filters.build_options({ "To Do", "Done" }, sample_tasks, labels)
+	local saw_label = false
+	for _, opt in m_opts.milestones do
+		if type(opt) == "table" and opt.value == "m-0" and opt.label == "Release 1.0" then
+			saw_label = true
+		end
+	end
+	assert(saw_label, "expected milestone filter option to show resolved title")
+
+	local mf_form = ms_helpers.new_form("add")
+	local _, _, _, _, err = ms_helpers.validate_form(mf_form)
+	assert(err ~= nil, "empty milestone title must fail validation")
+	mf_form.title.text = "v2.0"
+	mf_form.due_date.text = "2026-13-01"
+	_, _, _, _, err = ms_helpers.validate_form(mf_form)
+	assert(err ~= nil, "invalid due date must fail validation")
+	mf_form.due_date.text = "2026-02-31"
+	_, _, _, _, err = ms_helpers.validate_form(mf_form)
+	assert(err ~= nil, "Feb 31 must fail calendar validation")
+	mf_form.due_date.text = "2026-04-31"
+	_, _, _, _, err = ms_helpers.validate_form(mf_form)
+	assert(err ~= nil, "Apr 31 must fail calendar validation")
+	mf_form.due_date.text = "2026-02-29"
+	_, _, _, _, err = ms_helpers.validate_form(mf_form)
+	assert(err ~= nil, "non-leap Feb 29 must fail validation")
+	mf_form.due_date.text = "2024-02-29"
+	local leap_title, _, leap_due, _, leap_err = ms_helpers.validate_form(mf_form)
+	assert(leap_err == nil and leap_title == "v2.0" and leap_due == "2024-02-29", "leap Feb 29 should pass")
+	mf_form.due_date.text = "2026-08-15"
+	local title, _, due, clear_due, ok_err = ms_helpers.validate_form(mf_form)
+	assert(ok_err == nil and title == "v2.0" and due == "2026-08-15" and clear_due == false)
+
+	local rename_form = ms_helpers.new_form("rename", active_ms[1])
+	rename_form.due_date.text = ""
+	local r_title, _, r_due, r_clear, r_err = ms_helpers.validate_form(rename_form)
+	assert(r_err == nil and r_title == "Release 1.0" and r_due == nil and r_clear == true)
+
+	-- Milestone precondition checks guard against external rename or archive/restore drift.
+	assert(writes.check_milestone_op(active_ms[1], { kind = "archive", id = "m-0", expected_title = "Release 1.0", expected_archived = false }) == nil)
+	assert(writes.check_milestone_op(active_ms[1], { kind = "archive", id = "m-0", expected_title = "Renamed", expected_archived = false }) ~= nil)
+	assert(writes.check_milestone_op(nil, { kind = "delete", id = "m-1", expected_title = "Old Beta", expected_archived = true }) ~= nil)
+	assert(writes.check_milestone_op(archived_ms[1], { kind = "delete", id = "m-1", expected_title = "Old Beta", expected_archived = true }) == nil)
+	assert(writes.check_milestone_op(active_ms[1], { kind = "delete", id = "m-0", expected_title = "Release 1.0", expected_archived = true }) ~= nil)
+end
+
+-- Flow builder splits dependency chains (Now / 1 step away / Cycle) from Independent tasks,
+-- picks the highest-leverage Recommended task with makes_ready, and computes detail dependency_info.
+do
+	local flow_tasks = data.tasks('{"schemaVersion":2,"kind":"task-list","tasks":['
+		.. '{"id":"TASK-1","title":"Base","status":"To Do","dependencies":[]},'
+		.. '{"id":"TASK-2","title":"Mid","status":"To Do","dependencies":["TASK-1"]},'
+		.. '{"id":"TASK-3","title":"Independent","status":"To Do","dependencies":[]},'
+		.. '{"id":"TASK-4","title":"Active","status":"In Progress","dependencies":[]},'
+		.. '{"id":"TASK-5","title":"Finished","status":"Done","dependencies":[]}'
+		.. ']}')
+	assert(flow_tasks ~= nil and #flow_tasks == 5)
+	local summary = flow.build_flow(flow_tasks, { "To Do", "In Progress", "Done" })
+	assert(summary.ready == 2 and summary.in_progress == 1 and summary.waiting == 1,
+		"expected 2 ready, 1 in progress, 1 waiting")
+	assert(summary.recommended ~= nil and summary.recommended.task.id == "TASK-1" and summary.recommended.recommended == true)
+	assert(#summary.recommended.makes_ready == 1 and summary.recommended.makes_ready[1] == "TASK-2")
+	assert(#summary.chain_stages == 2 and summary.chain_stages[1].label == "Now" and summary.chain_stages[2].label == "1 step away")
+	assert(summary.chain_stages[1].items[1].task.id == "TASK-1")
+	assert(summary.chain_stages[2].items[1].task.id == "TASK-2")
+	assert(#summary.independent == 2)
+
+	local blockers, depends_on, blocks = flow.dependency_info("TASK-2", { "TASK-1" }, true, flow_tasks, { "To Do", "In Progress", "Done" })
+	assert(#blockers == 1 and blockers[1] == "TASK-1")
+	assert(#depends_on == 1 and depends_on[1].id == "TASK-1" and depends_on[1].title == "Base" and depends_on[1].done == false)
+	assert(#blocks == 0)
+
+	local _, _, base_blocks = flow.dependency_info("TASK-1", {}, false, flow_tasks, { "To Do", "In Progress", "Done" })
+	assert(#base_blocks == 1 and base_blocks[1].id == "TASK-2")
+
+	-- Filtering out a blocker keeps blocked tasks in their true chain depth (1 step away, not Now).
+	local vis_summary = flow.build_flow(flow_tasks, { "To Do", "In Progress", "Done" }, { ["task-2"] = true })
+	assert(vis_summary.ready == 0 and vis_summary.waiting == 1 and vis_summary.recommended == nil)
+	assert(#vis_summary.chain_stages == 1 and vis_summary.chain_stages[1].label == "1 step away")
+	assert(#vis_summary.chain_stages[1].items == 1 and vis_summary.chain_stages[1].items[1].task.id == "TASK-2")
+
+	-- makes_ready ignores In Progress dependents and tasks with extra external dependencies.
+	local mr_summary = flow.build_flow({
+		{ id = "TASK-1", title = "Root", status = "To Do", dependencies = {} },
+		{ id = "TASK-2", title = "External blocked", status = "To Do", dependencies = { "TASK-1", "TASK-99" } },
+		{ id = "TASK-3", title = "Already active", status = "In Progress", dependencies = { "TASK-1" } },
+	}, { "To Do", "In Progress", "Done" })
+	assert(mr_summary.recommended ~= nil and mr_summary.recommended.task.id == "TASK-1" and #mr_summary.recommended.makes_ready == 0,
+		"makes_ready must not claim In Progress or externally-blocked tasks")
+
+	-- Cycle detection isolates cyclic tasks into Cycle stage and counts them as waiting.
+	local cyc_summary = flow.build_flow({
+		{ id = "TASK-A", title = "A", status = "To Do", dependencies = { "TASK-B" } },
+		{ id = "TASK-B", title = "B", status = "To Do", dependencies = { "TASK-A" } },
+	}, { "To Do", "In Progress", "Done" })
+	assert(cyc_summary.ready == 0 and cyc_summary.waiting == 2 and #cyc_summary.chain_stages == 1 and cyc_summary.chain_stages[1].is_cycle == true)
+	assert(cyc_summary.recommended == nil)
+end
+
+return true

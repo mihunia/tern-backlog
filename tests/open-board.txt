@@ -1,0 +1,3 @@
+palette "Open Backlog Board"
+key Enter
+plugins expect "Backlog"

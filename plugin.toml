@@ -1,0 +1,13 @@
+schema = 1
+id = "backlog"
+name = "Backlog Board"
+version = "0.1.0"
+description = "Open a native Backlog.md pane with List, Board, Flow, and Milestones views."
+host = "src/host.luau"
+window = "src/window.luau"
+styles = ["board.css"]
+
+[[blocks]]
+id = "board"
+title = "Backlog Board"
+palette = false

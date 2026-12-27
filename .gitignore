@@ -1,0 +1,9 @@
+# OS & generated local files
+.DS_Store
+/tern.d.luau
+/out/
+/shots/
+
+# Local runtime files
+/backlog/.locks/
+/.ignore

@@ -1,0 +1,35 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init ms-ui --defaults >/dev/null && backlog milestone add 'Release 1.0' --description='First ship' --due-date=2026-06-01 >/dev/null && backlog task create --status='To Do' --priority=high --milestone='m-0' -- 'Ship v1' >/dev/null && backlog task create --status='Done' --milestone='m-0' -- 'Init repo' >/dev/null && backlog task create --status='To Do' -- 'Loose task' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Release 1.0"
+zoom
+
+# Switch to Milestones view and verify groups, progress, and No milestone section.
+click "[data-id*='mode-milestones']"
+plugins expect "No milestone"
+plugins expect "1/2 · 50%"
+plugins expect "Due 2026-06-01"
+plugins expect "Loose task"
+shot milestones
+
+# Create a new milestone via the form.
+click "[data-id*='new-milestone']"
+plugins expect "Create milestone"
+type "Beta"
+key Enter
+plugins expect "Beta"
+plugins expect "2 milestones"
+
+# Archive Beta, show archived, and permanently delete.
+click "[data-id*='m-1.header.right.archive']"
+plugins expect "Confirm archive"
+click "[data-id*='confirm-archive']"
+plugins expect "Show archived (1)"
+click "[data-id*='toggle-archived']"
+plugins expect "Archived milestones"
+click "[data-id*='m-1.header.right.delete']"
+plugins expect "cannot be restored"
+click "[data-id*='confirm-delete']"
+plugins expect "1 milestone"
