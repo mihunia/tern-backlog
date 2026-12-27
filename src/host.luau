@@ -8,11 +8,20 @@ local filters = require("./backlog-filter")
 local views = require("./backlog-view")
 local session = require("./backlog-session")
 local milestones = require("./backlog-milestone")
+local records = require("./backlog-records")
+local sections_view = require("./backlog-sections-view")
 type Task = data.Task
 type Details = data.Details
 type Milestone = data.Milestone
 type MilestoneForm = milestones.MilestoneForm
 type MilestoneConfirm = milestones.MilestoneConfirm
+type Document = data.Document
+type Decision = data.Decision
+type RecordConfirm = records.RecordConfirm
+type DraftForm = records.DraftForm
+type DocForm = records.DocForm
+type DecisionForm = records.DecisionForm
+type SectionDetail = sections_view.SectionDetail
 
 type Column = views.Column
 type Location = { column: number, row: number }
@@ -30,7 +39,31 @@ type State = {
 	locations: { [string]: Location },
 	all_statuses: { string },
 	all_tasks: { Task },
-	mode: "tasks" | "milestones",
+	mode: "overview" | "search" | "tasks" | "milestones" | "drafts" | "docs" | "decisions",
+	stats: data.StatsSnapshot?,
+	global_search_draft: input.Draft,
+	global_search_focused: boolean,
+	global_search_type: string,
+	global_search_results: { data.SearchResult }?,
+	global_search_loading: boolean,
+	global_search_revision: number,
+	global_search_error: string?,
+	drafts: { Task }?,
+	archived_drafts: { Task }?,
+	docs: { Document }?,
+	archived_docs: { Document }?,
+	decisions: { Decision }?,
+	archived_decisions: { Decision }?,
+	section_scope: "active" | "archived",
+	section_loading: boolean,
+	section_revision: number,
+	section_error: string?,
+	section_detail: SectionDetail?,
+	record_confirm: RecordConfirm?,
+	draft_form: DraftForm?,
+	doc_form: DocForm?,
+	decision_form: DecisionForm?,
+	decision_status_filter: string,
 	tasks_view: "list" | "board" | "flow",
 	list_scope: "active" | "completed" | "archived",
 	completed_tasks: { Task }?,
@@ -277,6 +310,8 @@ local function awaiting_task_details(form: TaskForm): boolean
 end
 
 local open_details: (State, BlockCx, string) -> ()
+local load_scope_tasks: (State, BlockCx, "completed" | "archived", boolean?) -> ()
+local load_section: (State, BlockCx, "drafts" | "docs" | "decisions", "active" | "archived", boolean?) -> ()
 local merge_task_refresh = forms.merge_refresh
 local schedule_poll: (State, BlockCx) -> ()
 
@@ -351,6 +386,9 @@ local function load_snapshot(
 				end
 				if state.tasks_view == "list" and state.list_scope ~= "active" then
 					load_scope_tasks(state, cx, state.list_scope, background)
+				end
+				if state.mode == "drafts" or state.mode == "docs" or state.mode == "decisions" then
+					load_section(state, cx, state.mode, state.section_scope, background)
 				end
 			end
 
@@ -464,6 +502,10 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 			local first_bind = state.root == nil
 			state.root = root
 			state.name = scope.name
+			local parsed_stats = data.statistics(stats)
+			if parsed_stats then
+				state.stats = parsed_stats
+			end
 			local live = boards[root] or {}
 			boards[root] = live
 			live[state] = cx
@@ -490,7 +532,7 @@ local function cancel_scope_load(state: State)
 	state.scope_error = nil
 end
 
-local function load_scope_tasks(state: State, cx: BlockCx, scope: "completed" | "archived", background: boolean?)
+load_scope_tasks = function(state: State, cx: BlockCx, scope: "completed" | "archived", background: boolean?)
 	local root, executable = state.root, state.executable
 	if not root or not executable then
 		return
@@ -1335,6 +1377,477 @@ local function submit_milestone_form(state: State, cx: BlockCx)
 	end
 end
 
+local function find_record_by_id(list: { any }?, id: string): any
+	local target = string.lower(id)
+	for _, entry in list or {} do
+		if type(entry.id) == "string" and string.lower(entry.id) == target then
+			return entry
+		end
+	end
+	return nil
+end
+
+load_section = function(state: State, cx: BlockCx, section: "drafts" | "docs" | "decisions", scope: "active" | "archived", background: boolean?)
+	local root, executable = state.root, state.executable
+	if not root or not executable then
+		return
+	end
+	state.section_revision += 1
+	local rev = state.section_revision
+	local cmd = if section == "drafts" then "draft" elseif section == "docs" then "doc" else "decision"
+	local args = { executable, "--project", ".", cmd, "list" }
+	if scope == "archived" then
+		table.insert(args, "--archived")
+	end
+	table.insert(args, "--json")
+	if not background then
+		state.section_loading = true
+		state.section_error = nil
+		cx:render()
+	end
+	local ok = pcall(tern.process.run, args, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) or state.section_revision ~= rev then
+			return
+		end
+		local archived = scope == "archived"
+		local parsed: any = nil
+		if not result.timed_out and result.status == 0 then
+			if section == "drafts" then
+				parsed = data.drafts(result.stdout, archived)
+			elseif section == "docs" then
+				parsed = data.documents(result.stdout, archived)
+			else
+				parsed = data.decisions(result.stdout, archived)
+			end
+		end
+		state.section_loading = false
+		if parsed then
+			if section == "drafts" then
+				if archived then state.archived_drafts = parsed else state.drafts = parsed end
+			elseif section == "docs" then
+				if archived then state.archived_docs = parsed else state.docs = parsed end
+			else
+				if archived then state.archived_decisions = parsed else state.decisions = parsed end
+			end
+			state.section_error = nil
+		else
+			state.section_error = if result.timed_out then "Loading " .. section .. " timed out." else unsupported(cmd .. " list")
+		end
+		cx:render()
+	end)
+	if not ok and state.section_revision == rev then
+		state.section_loading = false
+		state.section_error = "Could not start loading " .. section .. "."
+		cx:render()
+	end
+end
+
+local function open_section_detail(state: State, cx: BlockCx, section: "docs" | "decisions", id: string)
+	local root, executable = state.root, state.executable
+	if not root or not executable then
+		return
+	end
+	local pool: { any }? = if section == "docs"
+		then (if state.section_scope == "archived" then state.archived_docs else state.docs)
+		else (if state.section_scope == "archived" then state.archived_decisions else state.decisions)
+	local entry = find_record_by_id(pool, id)
+	local detail: SectionDetail = {
+		section = section,
+		id = if entry then entry.id else id,
+		title = if entry then entry.title else id,
+		loading = true,
+	}
+	state.section_detail = detail
+	state.record_confirm = nil
+	cx:render()
+	local cmd = if section == "docs" then "doc" else "decision"
+	local ok = pcall(tern.process.run, { executable, "--project", ".", cmd, "view", detail.id, "--json" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) or state.section_detail ~= detail then
+			return
+		end
+		detail.loading = false
+		if result.timed_out or result.status ~= 0 then
+			detail.error = if result.timed_out then "Timed out loading " .. detail.id .. "." else unsupported(cmd .. " view")
+			cx:render()
+			return
+		end
+		if section == "docs" then
+			local parsed = data.document_details(result.stdout, detail.id)
+			if not parsed then detail.error = unsupported("doc view") else detail.doc = parsed; detail.title = parsed.title end
+		else
+			local parsed = data.decision_details(result.stdout, detail.id)
+			if not parsed then detail.error = unsupported("decision view") else detail.decision = parsed; detail.title = parsed.title end
+		end
+		cx:render()
+	end)
+	if not ok and state.section_detail == detail then
+		detail.loading = false
+		detail.error = "Could not start " .. cmd .. " view."
+		cx:render()
+	end
+end
+
+local function submit_section_op(state: State, cx: BlockCx, section: "drafts" | "docs" | "decisions", key: string, request: writes.Request)
+	local root = state.root
+	if not root or not can_write(state) then
+		return
+	end
+	if writes.pending(root, key) then
+		return
+	end
+	state.section_error = nil
+	request.key = key
+	local prev_finish = request.finish
+	request.finish = function(message, failure_kind, saved, partial_save)
+		for live in boards[root] or {} do
+			if live.record_confirm and ("draft:" .. live.record_confirm.id == key or "doc:" .. live.record_confirm.id == key or "decision:" .. live.record_confirm.id == key) then
+				live.record_confirm = nil
+			end
+			if message then
+				live.section_error = message
+			elseif live.section_detail then
+				local sd = live.section_detail
+				local matches_doc = sd.section == "docs" and "doc:" .. sd.id == key and request.doc_op ~= nil
+				local matches_dec = sd.section == "decisions" and "decision:" .. sd.id == key and request.decision_op ~= nil
+				if matches_doc or matches_dec then
+					local op_kind = if request.doc_op then request.doc_op.kind else (request.decision_op and request.decision_op.kind)
+					if op_kind == "delete" then
+						live.section_detail = nil
+					elseif is_live(live) and boards[root] and boards[root][live]
+						and (op_kind == "archive" or op_kind == "restore" or op_kind == "edit" or op_kind == "accept" or op_kind == "reject")
+					then
+						open_section_detail(live, boards[root][live], sd.section, sd.id)
+					end
+				end
+			end
+		end
+		prev_finish(message, failure_kind, saved, partial_save)
+		render_checkout(root)
+		reconcile(root)
+	end
+	if not writes.enqueue(root, request) then
+		state.section_error = "That item already has a pending change in this checkout."
+	end
+	render_checkout(root)
+end
+
+local function submit_draft_form(state: State, cx: BlockCx)
+	local form, root, executable = state.draft_form, state.root, state.executable
+	if not form or form.saving or not root or not executable or not can_write(state) then
+		return
+	end
+	local title, desc, labels, assignees, err = records.validate_draft_form(form)
+	if err or not title then
+		form.error = err or "Invalid draft."
+		return
+	end
+	form.saving = true
+	form.error = nil
+	local accepted = writes.enqueue(root, {
+		key = "draft:new:" .. title,
+		executable = executable,
+		draft_op = { kind = "create", title = title, description = desc, labels = labels, assignees = assignees },
+		finish = function(message)
+			if is_live(state) and state.draft_form == form then
+				form.saving = false
+				if not message then
+					state.draft_form = nil
+					cx:frame({ { "focus", tern.json.null } })
+				else
+					form.error = message
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		form.saving = false
+		form.error = "That draft is already being created."
+	end
+end
+
+local function submit_doc_form(state: State, cx: BlockCx)
+	local form, root, executable = state.doc_form, state.root, state.executable
+	if not form or form.saving or not root or not executable or not can_write(state) then
+		return
+	end
+	local title, rel_path, labels, content, clear_content, err = records.validate_doc_form(form)
+	if err or not title then
+		form.error = err or "Invalid document."
+		return
+	end
+	form.saving = true
+	form.error = nil
+	local op: writes.DocOp = if form.mode == "create" then {
+		kind = "create",
+		title = title,
+		path = rel_path,
+		labels = labels,
+		content = content,
+	} else {
+		kind = "edit",
+		id = form.id,
+		title = title,
+		expected_title = form.original_title,
+		expected_archived = false,
+		labels = labels,
+		clear_labels = #labels == 0 and (form.original_labels or "") ~= "",
+		content = content,
+		clear_content = clear_content,
+	}
+	local accepted = writes.enqueue(root, {
+		key = "doc:" .. (form.id or ("new:" .. title)),
+		executable = executable,
+		doc_op = op,
+		finish = function(message)
+			if is_live(state) and state.doc_form == form then
+				form.saving = false
+				if not message then
+					local reopen_id = form.id
+					state.doc_form = nil
+					cx:frame({ { "focus", tern.json.null } })
+					if reopen_id and state.section_detail and state.section_detail.id == reopen_id then
+						open_section_detail(state, cx, "docs", reopen_id)
+					end
+				else
+					form.error = message
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		form.saving = false
+		form.error = "That document already has a pending change."
+	end
+end
+
+local function submit_decision_form(state: State, cx: BlockCx)
+	local form, root, executable = state.decision_form, state.root, state.executable
+	if not form or form.saving or not root or not executable or not can_write(state) then
+		return
+	end
+	local title, ctx_text, dec_text, cons_text, alt_text, err = records.validate_decision_form(form)
+	if err or not title then
+		form.error = err or "Invalid decision."
+		return
+	end
+	form.saving = true
+	form.error = nil
+	local op: writes.DecisionOp = if form.mode == "create" then {
+		kind = "create",
+		title = title,
+		status = form.status,
+		context = ctx_text,
+		decision = dec_text,
+		consequences = cons_text,
+		alternatives = alt_text,
+	} else {
+		kind = "edit",
+		id = form.id,
+		title = title,
+		expected_title = form.original_title,
+		expected_archived = false,
+		context = ctx_text,
+		decision = dec_text,
+		consequences = cons_text,
+		alternatives = alt_text,
+	}
+	local accepted = writes.enqueue(root, {
+		key = "decision:" .. (form.id or ("new:" .. title)),
+		executable = executable,
+		decision_op = op,
+		finish = function(message)
+			if is_live(state) and state.decision_form == form then
+				form.saving = false
+				if not message then
+					local reopen_id = form.id
+					state.decision_form = nil
+					cx:frame({ { "focus", tern.json.null } })
+					if reopen_id and state.section_detail and state.section_detail.id == reopen_id then
+						open_section_detail(state, cx, "decisions", reopen_id)
+					end
+				else
+					form.error = message
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		form.saving = false
+		form.error = "That decision already has a pending change."
+	end
+end
+
+local function run_global_search(state: State, cx: BlockCx)
+	local root, executable = state.root, state.executable
+	if not root or not executable then
+		return
+	end
+	local query = data.trim(state.global_search_draft.text)
+	state.global_search_revision += 1
+	local rev = state.global_search_revision
+	if query == "" then
+		state.global_search_loading = false
+		state.global_search_error = nil
+		state.global_search_results = {}
+		cx:render()
+		return
+	end
+	local args = { executable, "--project", ".", "search" }
+	if state.global_search_type ~= "" then
+		table.insert(args, "--type=" .. state.global_search_type)
+	end
+	table.insert(args, "--json")
+	table.insert(args, "--")
+	table.insert(args, query)
+	state.global_search_loading = true
+	state.global_search_error = nil
+	cx:render()
+	local ok = pcall(tern.process.run, args, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) or state.global_search_revision ~= rev then
+			return
+		end
+		state.global_search_loading = false
+		local parsed = if not result.timed_out and result.status == 0 then data.search_results(result.stdout) else nil
+		if parsed then
+			state.global_search_results = parsed
+			state.global_search_error = nil
+		else
+			state.global_search_error = if result.timed_out then "Search timed out." else unsupported("search")
+		end
+		cx:render()
+	end)
+	if not ok and state.global_search_revision == rev then
+		state.global_search_loading = false
+		state.global_search_error = "Could not start search."
+		cx:render()
+	end
+end
+
+local function submit_answer(state: State, cx: BlockCx)
+	local detail, root, executable = state.detail, state.root, state.executable
+	if not detail or not detail.answer_index or not detail.answer_draft or detail.answer_saving or not root or not executable or not can_write(state) then
+		return
+	end
+	local answer = data.trim(detail.answer_draft.text)
+	if answer == "" then
+		detail.answer_error = "Enter an answer."
+		return
+	end
+	local q_num = detail.answer_index
+	local id = detail.task.id
+	detail.answer_saving = true
+	detail.answer_error = nil
+	local accepted = writes.enqueue(root, {
+		key = id,
+		executable = executable,
+		answer_op = { id = id, number = q_num, answer = answer },
+		finish = function(message)
+			if is_live(state) and state.detail == detail then
+				detail.answer_saving = false
+				if not message then
+					detail.answer_index = nil
+					detail.answer_draft = nil
+					detail.answer_error = nil
+					cx:frame({ { "focus", tern.json.null } })
+					open_details(state, cx, id)
+				else
+					detail.answer_error = message
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		detail.answer_saving = false
+		detail.answer_error = "That task already has a pending change."
+	end
+end
+
+local function submit_promote_answer(state: State, cx: BlockCx, q_num: number)
+	local detail, root, executable = state.detail, state.root, state.executable
+	if not detail or not root or not executable or not can_write(state) then
+		return
+	end
+	local id = detail.task.id
+	local accepted = writes.enqueue(root, {
+		key = id,
+		executable = executable,
+		promote_answer_op = { id = id, number = q_num },
+		finish = function(message)
+			if is_live(state) and state.detail == detail then
+				if message then
+					state.move_error = { id = id, message = message, sticky = true }
+				else
+					open_details(state, cx, id)
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		state.move_error = { id = id, message = "That task already has a pending change.", sticky = true }
+	end
+end
+
+local function submit_demote(state: State, cx: BlockCx)
+	local detail, root, executable = state.detail, state.root, state.executable
+	if not detail or not detail.data or not root or not executable or not can_write(state) then
+		return
+	end
+	local id = detail.task.id
+	local title = detail.data.title
+	local expected_status = detail.confirm_status
+	local accepted = writes.enqueue(root, {
+		key = id,
+		executable = executable,
+		demote_op = { id = id, expected_title = title, expected_status = expected_status },
+		finish = function(message)
+			if is_live(state) then
+				if message then
+					state.move_error = { id = id, message = message, sticky = true }
+					if state.detail == detail then
+						detail.confirm_action = nil
+						detail.confirm_status = nil
+					end
+				else
+					if state.detail == detail then
+						state.detail = nil
+					end
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		state.move_error = { id = id, message = "That task already has a pending change.", sticky = true }
+	end
+end
+
+local function switch_section_mode(state: State, cx: BlockCx, target: "drafts" | "docs" | "decisions")
+	cancel_scope_load(state)
+	state.mode = target
+	state.detail = nil
+	state.section_detail = nil
+	state.record_confirm = nil
+	state.milestone_confirm = nil
+	state.milestone_error = nil
+	state.section_error = nil
+	state.picker = nil
+	state.search_focused = false
+	state.global_search_focused = false
+	state.section_scope = "active"
+	load_section(state, cx, target, "active")
+end
+
 local function start_move(state: State)
 	if state.mode ~= "tasks" or (state.tasks_view == "list" and state.list_scope ~= "active") then
 		return
@@ -1392,11 +1905,20 @@ local board: BlockDef<State> = {
 			all_statuses = {},
 			all_tasks = {},
 			mode = "tasks",
+			global_search_draft = { text = "", cursor = 0 },
+			global_search_focused = false,
+			global_search_type = "",
+			global_search_loading = false,
+			global_search_revision = 0,
 			tasks_view = "board",
 			list_scope = "active",
 			scope_loading = false,
 			scope_revision = 0,
 			list_collapsed = {},
+			section_scope = "active",
+			section_loading = false,
+			section_revision = 0,
+			decision_status_filter = "",
 			milestones = {},
 			archived_milestones = {},
 			milestone_labels = {},
@@ -1447,20 +1969,85 @@ local board: BlockDef<State> = {
 			return { main = views.form_view(state, view_deps, state.form) }
 		elseif state.milestone_form then
 			return { main = views.milestone_form_view(state, view_deps, state.milestone_form) }
+		elseif state.draft_form then
+			return { main = sections_view.draft_form_view(state, view_deps, state.draft_form) }
+		elseif state.doc_form then
+			return { main = sections_view.doc_form_view(state, view_deps, state.doc_form) }
+		elseif state.decision_form then
+			return { main = sections_view.decision_form_view(state, view_deps, state.decision_form) }
 		elseif state.picker then
 			return { main = views.picker_view(state.picker) }
+		elseif state.section_detail then
+			return { main = sections_view.section_detail_view(state, view_deps, state.section_detail) }
 		end
 		local detail = state.detail
 		local drawer = detail and views.uses_detail_panel(state, cx)
 		local main = if detail and not drawer then views.details_view(state, view_deps, detail, false)
-			elseif state.mode == "milestones" then views.milestones_view(state, view_deps, detail)
-			else views.board_view(state, view_deps, cx, detail)
+			elseif state.mode == "overview" then views.with_sidebar(state, view_deps, sections_view.overview_view(state, view_deps))
+			elseif state.mode == "search" then views.with_sidebar(state, view_deps, sections_view.search_view(state, view_deps))
+			elseif state.mode == "milestones" then views.with_sidebar(state, view_deps, views.milestones_view(state, view_deps, detail))
+			elseif state.mode == "drafts" then views.with_sidebar(state, view_deps, sections_view.drafts_view(state, view_deps))
+			elseif state.mode == "docs" then views.with_sidebar(state, view_deps, sections_view.docs_view(state, view_deps))
+			elseif state.mode == "decisions" then views.with_sidebar(state, view_deps, sections_view.decisions_view(state, view_deps))
+			else views.with_sidebar(state, view_deps, views.board_view(state, view_deps, cx, detail))
 		return {
 			main = main,
 			layer = if detail and drawer then ui.col({ views.details_view(state, view_deps, detail, true) }) else nil,
 		}
 	end,
 	key = function(state, key, cx)
+		if state.draft_form then
+			local df = state.draft_form
+			if df.saving then return false end
+			if key.name == "escape" then
+				state.draft_form = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" and ((key.ctrl or key.meta) or df.focused ~= "description") then
+				submit_draft_form(state, cx)
+			else
+				local draft = if df.focused == "title" then df.title
+					elseif df.focused == "description" then df.description
+					elseif df.focused == "labels" then df.labels
+					else df.assignees
+				return input.key(draft, key, df.focused == "description")
+			end
+			return true
+		end
+		if state.doc_form then
+			local df = state.doc_form
+			if df.saving then return false end
+			if key.name == "escape" then
+				state.doc_form = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" and ((key.ctrl or key.meta) or df.focused ~= "content") then
+				submit_doc_form(state, cx)
+			else
+				local draft = if df.focused == "title" then df.title
+					elseif df.focused == "path" then df.path
+					elseif df.focused == "labels" then df.labels
+					else df.content
+				return input.key(draft, key, df.focused == "content")
+			end
+			return true
+		end
+		if state.decision_form then
+			local df = state.decision_form
+			if df.saving then return false end
+			if key.name == "escape" then
+				state.decision_form = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" and ((key.ctrl or key.meta) or df.focused == "title") then
+				submit_decision_form(state, cx)
+			else
+				local draft = if df.focused == "title" then df.title
+					elseif df.focused == "context" then df.context
+					elseif df.focused == "decision" then df.decision
+					elseif df.focused == "consequences" then df.consequences
+					else df.alternatives
+				return input.key(draft, key, df.focused ~= "title")
+			end
+			return true
+		end
 		local m_form = state.milestone_form
 		if m_form then
 			if m_form.saving then
@@ -1535,6 +2122,36 @@ local board: BlockDef<State> = {
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
+		if state.detail and state.detail.answer_index and state.detail.answer_draft and not state.picker then
+			local detail = state.detail
+			if detail.answer_saving then return false end
+			if key.name == "escape" then
+				detail.answer_index = nil
+				detail.answer_draft = nil
+				detail.answer_error = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" then
+				submit_answer(state, cx)
+			else
+				return input.key(detail.answer_draft :: input.Draft, key, false)
+			end
+			return true
+		end
+		if state.global_search_focused and state.mode == "search" and not state.detail and not state.section_detail then
+			if key.name == "escape" then
+				state.global_search_focused = false
+				cx:frame({ { "focus", tern.json.null } })
+				return true
+			elseif key.name == "enter" then
+				run_global_search(state, cx)
+				return true
+			end
+			local handled = input.key(state.global_search_draft, key, false)
+			if handled then
+				run_global_search(state, cx)
+			end
+			return handled
+		end
 		if state.search_focused and not state.form and not state.picker then
 			if key.name == "escape" then
 				state.search_focused = false
@@ -1570,17 +2187,64 @@ local board: BlockDef<State> = {
 			end
 			return true
 		end
-		if key.name == "/" and not state.detail then
-			state.search_focused = true
-			cx:frame({ { "focus", "main.filter-bar.right.search-wrap.search" } })
+		if key.name == "/" and not state.detail and not state.section_detail then
+			if state.mode == "search" then
+				state.global_search_focused = true
+				cx:frame({ { "focus", "main.workspace.body.global-search-bar.right.search-wrap.global-search" } })
+			else
+				state.search_focused = true
+				cx:frame({ { "focus", "main.workspace.body.filter-bar.right.search-wrap.search" } })
+			end
 			return true
-		elseif key.name == "n" then
+		elseif key.name == "n" and not state.section_detail then
 			if state.mode == "milestones" then
 				start_milestone_create(state, cx)
+			elseif state.mode == "drafts" then
+				if can_write(state) then
+					state.draft_form = records.new_draft_form()
+					cx:render()
+					cx:frame({ { "focus", "main.draft-form-fields.field-title.title" } })
+				end
+			elseif state.mode == "docs" then
+				if can_write(state) then
+					state.doc_form = records.new_doc_form("create")
+					cx:render()
+					cx:frame({ { "focus", "main.doc-form-fields.field-title.title" } })
+				end
+			elseif state.mode == "decisions" then
+				if can_write(state) then
+					state.decision_form = records.new_decision_form("create")
+					cx:render()
+					cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
+				end
+			elseif state.mode == "overview" or state.mode == "search" then
+				-- No create shortcut in Overview or Search.
 			else
 				start_create(state, cx)
 			end
 			return true
+		elseif key.name == "escape" and state.record_confirm then
+			state.record_confirm = nil
+			return true
+		elseif key.name == "escape" and state.section_detail then
+			state.section_detail = nil
+			return true
+		elseif key.name == "r" and state.section_detail then
+			open_section_detail(state, cx, state.section_detail.section, state.section_detail.id)
+			return true
+		elseif key.name == "e" and state.section_detail and can_write(state) then
+			local sd = state.section_detail
+			if sd.section == "docs" and sd.doc and not sd.doc.archived then
+				state.doc_form = records.new_doc_form("edit", sd.doc)
+				cx:render()
+				cx:frame({ { "focus", "main.doc-form-fields.field-title.title" } })
+				return true
+			elseif sd.section == "decisions" and sd.decision and not sd.decision.archived then
+				state.decision_form = records.new_decision_form("edit", sd.decision)
+				cx:render()
+				cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
+				return true
+			end
 		elseif key.name == "m" and state.mode == "tasks" and state.tasks_view == "board" then
 			start_move(state)
 			return true
@@ -1645,6 +2309,76 @@ local board: BlockDef<State> = {
 		return true
 	end,
 	event = function(state, ev, cx)
+		if state.draft_form then
+			local df = state.draft_form
+			local field_key = if type(ev.id) == "string" then string.match(ev.id, "%.field%-([%w_]+)%.") else nil
+			local draft = if field_key == "title" then df.title
+				elseif field_key == "description" then df.description
+				elseif field_key == "labels" then df.labels
+				elseif field_key == "assignees" then df.assignees
+				else nil
+			if ev.ev == "edit" and draft and not df.saving then
+				df.focused = field_key :: any
+				input.edit(draft, ev, field_key == "description")
+				df.error = nil
+			elseif ev.ev == "focus" and draft then
+				df.focused = field_key :: any
+				cx:frame({ { "focus", ev.id } })
+			elseif ev.ev == "action" then
+				if ev.act == "submit-draft-form" then submit_draft_form(state, cx)
+				elseif ev.act == "cancel-draft-form" and not df.saving then state.draft_form = nil; cx:frame({ { "focus", tern.json.null } })
+				elseif ev.act == "dismiss-draft-form-error" then df.error = nil
+				end
+			end
+			return
+		end
+		if state.doc_form then
+			local df = state.doc_form
+			local field_key = if type(ev.id) == "string" then string.match(ev.id, "%.field%-([%w_]+)%.") else nil
+			local draft = if field_key == "title" then df.title
+				elseif field_key == "path" then df.path
+				elseif field_key == "labels" then df.labels
+				elseif field_key == "content" then df.content
+				else nil
+			if ev.ev == "edit" and draft and not df.saving then
+				df.focused = field_key :: any
+				input.edit(draft, ev, field_key == "content")
+				df.error = nil
+			elseif ev.ev == "focus" and draft then
+				df.focused = field_key :: any
+				cx:frame({ { "focus", ev.id } })
+			elseif ev.ev == "action" then
+				if ev.act == "submit-doc-form" then submit_doc_form(state, cx)
+				elseif ev.act == "cancel-doc-form" and not df.saving then state.doc_form = nil; cx:frame({ { "focus", tern.json.null } })
+				elseif ev.act == "dismiss-doc-form-error" then df.error = nil
+				end
+			end
+			return
+		end
+		if state.decision_form then
+			local df = state.decision_form
+			local field_key = if type(ev.id) == "string" then string.match(ev.id, "%.field%-([%w_]+)%.") else nil
+			local draft = if field_key == "title" then df.title
+				elseif field_key == "context" then df.context
+				elseif field_key == "decision" then df.decision
+				elseif field_key == "consequences" then df.consequences
+				elseif field_key == "alternatives" then df.alternatives
+				else nil
+			if ev.ev == "edit" and draft and not df.saving then
+				df.focused = field_key :: any
+				input.edit(draft, ev, field_key ~= "title")
+				df.error = nil
+			elseif ev.ev == "focus" and draft then
+				df.focused = field_key :: any
+				cx:frame({ { "focus", ev.id } })
+			elseif ev.ev == "action" then
+				if ev.act == "submit-decision-form" then submit_decision_form(state, cx)
+				elseif ev.act == "cancel-decision-form" and not df.saving then state.decision_form = nil; cx:frame({ { "focus", tern.json.null } })
+				elseif ev.act == "dismiss-decision-form-error" then df.error = nil
+				end
+			end
+			return
+		end
 		if state.milestone_form then
 			local m_form = state.milestone_form
 			local field_key = if type(ev.id) == "string" then string.match(ev.id, "%.field%-([%w_]+)%.") else nil
@@ -1797,7 +2531,20 @@ local board: BlockDef<State> = {
 			end
 			return
 		end
-		if ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.search$") then
+		if ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.global%-search$") then
+			state.global_search_focused = true
+			input.edit(state.global_search_draft, ev, false)
+			run_global_search(state, cx)
+			return
+		elseif ev.ev == "focus" and type(ev.id) == "string" and string.match(ev.id, "%.global%-search$") then
+			state.global_search_focused = true
+			cx:frame({ { "focus", ev.id } })
+			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.answer%-input$") and state.detail and state.detail.answer_draft and not state.detail.answer_saving then
+			input.edit(state.detail.answer_draft, ev, false)
+			state.detail.answer_error = nil
+			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.search$") then
 			state.search_focused = true
 			input.edit(state.search_draft, ev, false)
 			state.filters.query = state.search_draft.text
@@ -1838,7 +2585,12 @@ local board: BlockDef<State> = {
 			end
 		end
 		if ev.ev == "action" then
-			if ev.act == "clear" and type(ev.id) == "string" and string.match(ev.id, "%.search$") then
+			if ev.act == "clear" and type(ev.id) == "string" and string.match(ev.id, "%.global%-search$") then
+				state.global_search_draft = { text = "", cursor = 0 }
+				state.global_search_results = {}
+				state.global_search_error = nil
+				return
+			elseif ev.act == "clear" and type(ev.id) == "string" and string.match(ev.id, "%.search$") then
 				state.search_draft = { text = "", cursor = 0 }
 				state.filters.query = ""
 				rebuild_columns(state)
@@ -1873,6 +2625,32 @@ local board: BlockDef<State> = {
 				state.detail.confirm_action = "archive"
 				state.detail.confirm_status = state.detail.data.status
 				state.detail.confirm_completed = nil
+			elseif ev.act == "prompt-demote" and state.detail and state.detail.data then
+				state.detail.confirm_action = "demote"
+				state.detail.confirm_status = state.detail.data.status
+				state.detail.confirm_completed = nil
+			elseif ev.act == "confirm-demote" and state.detail and state.detail.confirm_action == "demote" then
+				submit_demote(state, cx)
+			elseif ev.act == "open-answer" and state.detail and type(ev.value) == "string" then
+				local q_num = tonumber(ev.value)
+				if q_num then
+					state.detail.answer_index = q_num
+					state.detail.answer_draft = { text = "", cursor = 0 }
+					state.detail.answer_error = nil
+					cx:render()
+				end
+			elseif ev.act == "cancel-answer" and state.detail then
+				state.detail.answer_index = nil
+				state.detail.answer_draft = nil
+				state.detail.answer_error = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif ev.act == "submit-answer" then
+				submit_answer(state, cx)
+			elseif ev.act == "promote-answer" and state.detail and type(ev.value) == "string" then
+				local q_num = tonumber(ev.value)
+				if q_num then
+					submit_promote_answer(state, cx, q_num)
+				end
 			elseif ev.act == "prompt-delete" and state.detail and state.detail.data then
 				local final_status = state.all_statuses[#state.all_statuses]
 				local current_status = state.detail.data.status
@@ -1888,11 +2666,51 @@ local board: BlockDef<State> = {
 				submit_archive(state, state.detail.task.id, false, state.detail.confirm_status, nil)
 			elseif ev.act == "confirm-delete" and state.detail and state.detail.confirm_action == "delete" then
 				submit_archive(state, state.detail.task.id, true, state.detail.confirm_status, state.detail.confirm_completed)
+			elseif ev.act == "mode-overview" then
+				cancel_scope_load(state)
+				state.section_revision += 1
+				state.section_loading = false
+				state.mode = "overview"
+				state.detail = nil
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
+				state.picker = nil
+				state.search_focused = false
+				state.global_search_focused = false
+			elseif ev.act == "mode-search" then
+				cancel_scope_load(state)
+				state.section_revision += 1
+				state.section_loading = false
+				state.mode = "search"
+				state.detail = nil
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
+				state.picker = nil
+				state.search_focused = false
+				state.global_search_focused = true
+				cx:render()
+				cx:frame({ { "focus", "main.workspace.body.global-search-bar.right.search-wrap.global-search" } })
+			elseif ev.act == "gs-type-all" then
+				state.global_search_type = ""; run_global_search(state, cx)
+			elseif ev.act == "gs-type-task" then
+				state.global_search_type = "task"; run_global_search(state, cx)
+			elseif ev.act == "gs-type-document" then
+				state.global_search_type = "document"; run_global_search(state, cx)
+			elseif ev.act == "gs-type-decision" then
+				state.global_search_type = "decision"; run_global_search(state, cx)
 			elseif ev.act == "mode-tasks" then
+				state.section_revision += 1
+				state.section_loading = false
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
 				state.mode = "tasks"
 				state.milestone_confirm = nil
 				state.milestone_error = nil
 				state.search_focused = false
+				state.global_search_focused = false
 			elseif ev.act == "view-list" then
 				state.mode = "tasks"
 				state.tasks_view = "list"
@@ -1911,6 +2729,8 @@ local board: BlockDef<State> = {
 				state.tasks_view = "flow"
 				state.search_focused = false
 			elseif ev.act == "open-task" and type(ev.value) == "string" then
+				state.section_detail = nil
+				state.record_confirm = nil
 				open_details(state, cx, ev.value)
 			elseif ev.act == "list-scope-active" then
 				cancel_scope_load(state)
@@ -1925,10 +2745,205 @@ local board: BlockDef<State> = {
 				state.list_collapsed[ev.value] = not state.list_collapsed[ev.value]
 			elseif ev.act == "mode-milestones" then
 				cancel_scope_load(state)
+				state.section_revision += 1
+				state.section_loading = false
 				state.mode = "milestones"
 				state.detail = nil
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
 				state.picker = nil
 				state.search_focused = false
+				state.global_search_focused = false
+			elseif ev.act == "mode-drafts" then
+				switch_section_mode(state, cx, "drafts")
+			elseif ev.act == "mode-docs" then
+				switch_section_mode(state, cx, "docs")
+			elseif ev.act == "mode-decisions" then
+				switch_section_mode(state, cx, "decisions")
+			elseif ev.act == "section-scope-active" then
+				state.section_scope = "active"
+				state.record_confirm = nil
+				if state.mode == "drafts" or state.mode == "docs" or state.mode == "decisions" then
+					load_section(state, cx, state.mode, "active")
+				end
+			elseif ev.act == "section-scope-archived" then
+				state.section_scope = "archived"
+				state.record_confirm = nil
+				if state.mode == "drafts" or state.mode == "docs" or state.mode == "decisions" then
+					load_section(state, cx, state.mode, "archived")
+				end
+			elseif ev.act == "dismiss-section-error" then
+				state.section_error = nil
+			elseif ev.act == "cancel-record-confirm" then
+				state.record_confirm = nil
+			elseif ev.act == "close-section-detail" then
+				state.section_detail = nil
+			elseif ev.act == "dec-status-all" then
+				state.decision_status_filter = ""
+			elseif ev.act == "dec-status-proposed" then
+				state.decision_status_filter = "proposed"
+			elseif ev.act == "dec-status-accepted" then
+				state.decision_status_filter = "accepted"
+			elseif ev.act == "dec-status-rejected" then
+				state.decision_status_filter = "rejected"
+			elseif ev.act == "dec-status-superseded" then
+				state.decision_status_filter = "superseded"
+			elseif ev.act == "new-draft" and can_write(state) then
+				state.draft_form = records.new_draft_form()
+				cx:render()
+				cx:frame({ { "focus", "main.draft-form-fields.field-title.title" } })
+			elseif ev.act == "new-doc" and can_write(state) then
+				state.doc_form = records.new_doc_form("create")
+				cx:render()
+				cx:frame({ { "focus", "main.doc-form-fields.field-title.title" } })
+			elseif ev.act == "new-decision" and can_write(state) then
+				state.decision_form = records.new_decision_form("create")
+				cx:render()
+				cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
+			elseif ev.act == "open-doc" and type(ev.value) == "string" then
+				state.detail = nil
+				open_section_detail(state, cx, "docs", ev.value)
+			elseif ev.act == "open-decision" and type(ev.value) == "string" then
+				state.detail = nil
+				open_section_detail(state, cx, "decisions", ev.value)
+			elseif ev.act == "prompt-detail-record-archive" and state.section_detail then
+				local sd = state.section_detail
+				local archived = (sd.doc and sd.doc.archived) or (sd.decision and sd.decision.archived) or false
+				if not archived then
+					state.record_confirm = { section = sd.section, kind = "archive", id = sd.id, title = sd.title, expected_archived = false }
+				end
+			elseif ev.act == "prompt-detail-record-delete" and state.section_detail then
+				local sd = state.section_detail
+				local archived = (sd.doc and sd.doc.archived) or (sd.decision and sd.decision.archived) or false
+				if archived then
+					state.record_confirm = { section = sd.section, kind = "delete", id = sd.id, title = sd.title, expected_archived = true }
+				end
+			elseif ev.act == "prompt-detail-decision-accept" and can_write(state) and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived then
+				local d = state.section_detail.decision
+				state.record_confirm = { section = "decisions", kind = "accept", id = d.id, title = d.title, expected_archived = false, expected_status = d.status }
+			elseif ev.act == "prompt-detail-decision-reject" and can_write(state) and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived then
+				local d = state.section_detail.decision
+				state.record_confirm = { section = "decisions", kind = "reject", id = d.id, title = d.title, expected_archived = false, expected_status = d.status }
+			elseif ev.act == "edit-doc" and state.section_detail and state.section_detail.doc and not state.section_detail.doc.archived and can_write(state) then
+				state.doc_form = records.new_doc_form("edit", state.section_detail.doc)
+				cx:render()
+				cx:frame({ { "focus", "main.doc-form-fields.field-title.title" } })
+			elseif ev.act == "edit-decision" and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived and can_write(state) then
+				state.decision_form = records.new_decision_form("edit", state.section_detail.decision)
+				cx:render()
+				cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
+			elseif ev.act == "prompt-draft-promote" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.drafts, ev.value)
+				if d then state.record_confirm = { section = "drafts", kind = "promote", id = d.id, title = d.title, expected_archived = false } end
+			elseif ev.act == "prompt-draft-archive" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.drafts, ev.value)
+				if d then state.record_confirm = { section = "drafts", kind = "archive", id = d.id, title = d.title, expected_archived = false } end
+			elseif ev.act == "prompt-draft-delete" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.archived_drafts, ev.value)
+				if d then state.record_confirm = { section = "drafts", kind = "delete", id = d.id, title = d.title, expected_archived = true } end
+			elseif ev.act == "restore-draft" and type(ev.value) == "string" and state.executable then
+				local d = find_record_by_id(state.archived_drafts, ev.value)
+				submit_section_op(state, cx, "drafts", "draft:" .. ev.value, {
+					key = "draft:" .. ev.value, executable = state.executable,
+					draft_op = { kind = "restore", id = ev.value, expected_title = if d then d.title else nil, expected_archived = true },
+					finish = function() end,
+				})
+			elseif ev.act == "prompt-doc-archive" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.docs, ev.value)
+				if d then state.record_confirm = { section = "docs", kind = "archive", id = d.id, title = d.title, expected_archived = false } end
+			elseif ev.act == "prompt-doc-delete" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.archived_docs, ev.value)
+				if d then state.record_confirm = { section = "docs", kind = "delete", id = d.id, title = d.title, expected_archived = true } end
+			elseif ev.act == "restore-doc" and type(ev.value) == "string" and state.executable then
+				local d = find_record_by_id(state.archived_docs, ev.value)
+				submit_section_op(state, cx, "docs", "doc:" .. ev.value, {
+					key = "doc:" .. ev.value, executable = state.executable,
+					doc_op = { kind = "restore", id = ev.value, expected_title = if d then d.title else nil, expected_archived = true },
+					finish = function() end,
+				})
+			elseif ev.act == "prompt-decision-accept" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.decisions, ev.value)
+				if d then state.record_confirm = { section = "decisions", kind = "accept", id = d.id, title = d.title, expected_archived = false, expected_status = d.status } end
+			elseif ev.act == "prompt-decision-reject" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.decisions, ev.value)
+				if d then state.record_confirm = { section = "decisions", kind = "reject", id = d.id, title = d.title, expected_archived = false, expected_status = d.status } end
+			elseif ev.act == "prompt-decision-archive" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.decisions, ev.value)
+				if d then state.record_confirm = { section = "decisions", kind = "archive", id = d.id, title = d.title, expected_archived = false } end
+			elseif ev.act == "prompt-decision-delete" and type(ev.value) == "string" then
+				local d = find_record_by_id(state.archived_decisions, ev.value)
+				if d then state.record_confirm = { section = "decisions", kind = "delete", id = d.id, title = d.title, expected_archived = true } end
+			elseif ev.act == "restore-decision" and type(ev.value) == "string" and state.executable then
+				local d = find_record_by_id(state.archived_decisions, ev.value)
+				submit_section_op(state, cx, "decisions", "decision:" .. ev.value, {
+					key = "decision:" .. ev.value, executable = state.executable,
+					decision_op = { kind = "restore", id = ev.value, expected_title = if d then d.title else nil, expected_archived = true },
+					finish = function() end,
+				})
+			elseif ev.act == "confirm-record-promote" and state.record_confirm and state.record_confirm.section == "drafts" and state.executable then
+				local c = state.record_confirm
+				submit_section_op(state, cx, "drafts", "draft:" .. c.id, {
+					key = "draft:" .. c.id, executable = state.executable,
+					draft_op = { kind = "promote", id = c.id, expected_title = c.title, expected_archived = false },
+					finish = function() end,
+				})
+			elseif ev.act == "confirm-record-archive" and state.record_confirm and state.executable then
+				local c = state.record_confirm
+				if c.section == "drafts" then
+					submit_section_op(state, cx, "drafts", "draft:" .. c.id, {
+						key = "draft:" .. c.id, executable = state.executable,
+						draft_op = { kind = "archive", id = c.id, expected_title = c.title, expected_archived = false },
+						finish = function() end,
+					})
+				elseif c.section == "docs" then
+					submit_section_op(state, cx, "docs", "doc:" .. c.id, {
+						key = "doc:" .. c.id, executable = state.executable,
+						doc_op = { kind = "archive", id = c.id, expected_title = c.title, expected_archived = false },
+						finish = function() end,
+					})
+				else
+					submit_section_op(state, cx, "decisions", "decision:" .. c.id, {
+						key = "decision:" .. c.id, executable = state.executable,
+						decision_op = { kind = "archive", id = c.id, expected_title = c.title, expected_archived = false },
+						finish = function() end,
+					})
+				end
+			elseif ev.act == "confirm-record-delete" and state.record_confirm and state.executable then
+				local c = state.record_confirm
+				if c.section == "drafts" then
+					submit_section_op(state, cx, "drafts", "draft:" .. c.id, {
+						key = "draft:" .. c.id, executable = state.executable,
+						draft_op = { kind = "delete", id = c.id, expected_title = c.title, expected_archived = true },
+						finish = function() end,
+					})
+				elseif c.section == "docs" then
+					submit_section_op(state, cx, "docs", "doc:" .. c.id, {
+						key = "doc:" .. c.id, executable = state.executable,
+						doc_op = { kind = "delete", id = c.id, expected_title = c.title, expected_archived = true },
+						finish = function() end,
+					})
+				else
+					submit_section_op(state, cx, "decisions", "decision:" .. c.id, {
+						key = "decision:" .. c.id, executable = state.executable,
+						decision_op = { kind = "delete", id = c.id, expected_title = c.title, expected_archived = true },
+						finish = function() end,
+					})
+				end
+			elseif ev.act == "confirm-record-accept" and state.record_confirm and state.record_confirm.section == "decisions" and state.executable then
+				local c = state.record_confirm
+				submit_section_op(state, cx, "decisions", "decision:" .. c.id, {
+					key = "decision:" .. c.id, executable = state.executable,
+					decision_op = { kind = "accept", id = c.id, expected_title = c.title, expected_archived = false, expected_status = c.expected_status },
+					finish = function() end,
+				})
+			elseif ev.act == "confirm-record-reject" and state.record_confirm and state.record_confirm.section == "decisions" and state.executable then
+				local c = state.record_confirm
+				submit_section_op(state, cx, "decisions", "decision:" .. c.id, {
+					key = "decision:" .. c.id, executable = state.executable,
+					decision_op = { kind = "reject", id = c.id, expected_title = c.title, expected_archived = false, expected_status = c.expected_status },
+					finish = function() end,
+				})
 			elseif ev.act == "new-milestone" then
 				start_milestone_create(state, cx)
 			elseif ev.act == "rename-milestone" and type(ev.value) == "string" then
@@ -2004,7 +3019,7 @@ local board: BlockDef<State> = {
 					end
 				end
 			elseif ev.act == "same-column" and type(ev.item) == "string" and type(ev.id) == "string" and type(ev.value) == "number" then
-				local index = tonumber(string.match(ev.id, "^main%.columns%.column%-(%d+)%.tasks$"))
+				local index = tonumber(string.match(ev.id, "%.columns%.column%-(%d+)%.tasks$"))
 				local column = index and state.columns[index]
 				local id = item_id(ev.item)
 				if column and not column.unknown and id and #column.tasks > 1 then
@@ -2027,7 +3042,7 @@ local board: BlockDef<State> = {
 					end
 				end
 			elseif ev.act == "move-task" and ev.item and ev.id then
-				local index = tonumber(string.match(ev.id, "^main%.columns%.column%-(%d+)"))
+				local index = tonumber(string.match(ev.id, "%.columns%.column%-(%d+)"))
 				local column = index and state.columns[index]
 				local id = item_id(ev.item)
 				if id and column then
@@ -2043,7 +3058,7 @@ local board: BlockDef<State> = {
 		elseif (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string"
 			and (not state.detail or views.uses_detail_panel(state, cx))
 		then
-			if ev.id == "main.status-tabs" then
+			if type(ev.id) == "string" and string.match(ev.id, "%.status%-tabs$") then
 				local column = tonumber(ev.item)
 				if column and state.columns[column] and column ~= state.column then
 					select_row(state, column, 1)

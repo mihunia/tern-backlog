@@ -22,9 +22,13 @@ export type DetailView = {
 	task: Task,
 	data: Details?,
 	error: string?,
-	confirm_action: ("archive" | "delete")?,
+	confirm_action: ("archive" | "delete" | "demote")?,
 	confirm_status: string?,
 	confirm_completed: boolean?,
+	answer_index: number?,
+	answer_draft: input.Draft?,
+	answer_saving: boolean?,
+	answer_error: string?,
 }
 export type MovePicker = { task: string, destinations: { string }, index: number }
 
@@ -36,7 +40,23 @@ export type ViewState = {
 	columns: { Column },
 	all_statuses: { string },
 	all_tasks: { Task },
-	mode: "tasks" | "milestones",
+	mode: "overview" | "search" | "tasks" | "milestones" | "drafts" | "docs" | "decisions",
+	stats: data.StatsSnapshot?,
+	global_search_draft: input.Draft,
+	global_search_type: string,
+	global_search_results: { data.SearchResult }?,
+	global_search_loading: boolean,
+	global_search_error: string?,
+	drafts: { Task }?,
+	archived_drafts: { Task }?,
+	docs: { data.Document }?,
+	archived_docs: { data.Document }?,
+	decisions: { data.Decision }?,
+	archived_decisions: { data.Decision }?,
+	section_scope: "active" | "archived",
+	section_loading: boolean,
+	section_error: string?,
+	decision_status_filter: string,
 	tasks_view: "list" | "board" | "flow",
 	list_scope: "active" | "completed" | "archived",
 	completed_tasks: { Task }?,
@@ -588,9 +608,139 @@ local function details_view(state: ViewState, deps: Deps, detail: DetailView, si
 		if #task.definitionOfDone > 0 then
 			table.insert(body, checklist_section("Definition of done", task.definitionOfDone))
 		end
+local function linked_record_id(entry: any, prefix: string): (string?, string)
+	if type(entry) == "string" then
+		local trimmed = data.trim(entry)
+		local lower = string.lower(trimmed)
+		if string.sub(lower, 1, #prefix) == prefix then
+			return trimmed, trimmed
+		end
+		return nil, trimmed
+	elseif type(entry) == "table" then
+		local id = if type(entry.id) == "string" then entry.id else nil
+		local title = if type(entry.title) == "string" and entry.title ~= "" then entry.title else nil
+		local label = if id and title then id .. " · " .. title else (id or title or record_text(entry) or "")
+		return id, label
+	end
+	return nil, record_text(entry) or ""
+end
+
+local function cross_link_section(key: string, title: string, entries: { any }?, prefix: string, act: string): Node?
+	if not entries or #entries == 0 then
+		return nil
+	end
+	local chips: { Node } = {}
+	for index, entry in entries do
+		local id, label = linked_record_id(entry, prefix)
+		if label ~= "" then
+			if id then
+				table.insert(chips, ui.button(label, {
+					key = "link-" .. tostring(index), size = "sm", variant = "quiet",
+					role = "backlog-dep-chip",
+					actions = { click = act .. "=" .. id },
+				}))
+			else
+				table.insert(chips, ui.node("text", {
+					key = "plain-" .. tostring(index),
+					spans = { ui.span(label, "muted") },
+				}))
+			end
+		end
+	end
+	if #chips == 0 then
+		return nil
+	end
+	return detail_section(key, title, { ui.node("row", { key = "chips", gap = "xs", wrap = true }, chips) })
+end
+
+local function questions_section(state: ViewState, detail: DetailView, task: Details, editable: boolean, pending: boolean): Node?
+	local questions = task.questions
+	if not questions or #questions == 0 then
+		return nil
+	end
+	local rows: { Node } = {}
+	for i, q in questions do
+		if type(q) == "table" then
+			local q_num = if type(q.index) == "number" then q.index else i
+			local body_text = if type(q.body) == "string" then q.body else (record_text(q) or "")
+			local meta_parts: { string } = {}
+			if type(q.author) == "string" and q.author ~= "" then table.insert(meta_parts, q.author) end
+			local q_date = display_task_date(if type(q.createdAt) == "string" then q.createdAt else nil, false)
+			if q_date then table.insert(meta_parts, q_date) end
+			local header_spans: { any } = { ui.span("Q" .. tostring(q_num) .. "  ", "mono muted"), ui.span(body_text, "strong") }
+			local card_items: { Node } = {
+				ui.node("text", { key = "q-body", spans = header_spans }),
+			}
+			if #meta_parts > 0 then
+				table.insert(card_items, ui.node("text", { key = "q-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(meta_parts, " · "), "muted") } }))
+			end
+			local ans = q.answer
+			if type(ans) == "table" and type(ans.body) == "string" and data.trim(ans.body) ~= "" then
+				local a_meta: { string } = {}
+				if type(ans.author) == "string" and ans.author ~= "" then table.insert(a_meta, ans.author) end
+				local a_date = display_task_date(if type(ans.createdAt) == "string" then ans.createdAt else nil, false)
+				if a_date then table.insert(a_meta, a_date) end
+				table.insert(card_items, ui.node("text", { key = "a-body", spans = { ui.span("A: ", "accent"), ans.body } }))
+				local footer_nodes: { Node } = {}
+				if #a_meta > 0 then
+					table.insert(footer_nodes, ui.node("text", { key = "a-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(a_meta, " · "), "muted") } }))
+				end
+				if type(q.decisionId) == "string" and q.decisionId ~= "" then
+					table.insert(footer_nodes, ui.button("↗ " .. q.decisionId, {
+						key = "open-q-dec", size = "sm", variant = "quiet", role = "backlog-dep-chip",
+						actions = { click = "open-decision=" .. q.decisionId },
+					}))
+				else
+					table.insert(footer_nodes, ui.button("Promote to decision", {
+						key = "promote-q", size = "sm", variant = "quiet", busy = pending,
+						actions = { click = "promote-answer=" .. tostring(q_num) },
+						disabled = not editable or pending,
+					}))
+				end
+				table.insert(card_items, ui.node("row", { key = "a-footer", gap = "sm", align = "center", wrap = true }, footer_nodes))
+			elseif detail.answer_index == q_num and detail.answer_draft then
+				local draft = detail.answer_draft
+				if detail.answer_error then
+					table.insert(card_items, ui.text(ui.span(detail.answer_error, "warning")))
+				end
+				table.insert(card_items, ui.node("input", {
+					key = "answer-input",
+					text = draft.text, cursor = draft.cursor, anchor = draft.anchor,
+					placeholder = "Write answer…", aria = "Answer for question " .. tostring(q_num),
+					disabled = detail.answer_saving == true,
+				}))
+				table.insert(card_items, ui.node("row", { key = "answer-actions", gap = "xs", wrap = true }, {
+					ui.button("Submit answer", {
+						key = "submit-answer", size = "sm", variant = "primary", busy = detail.answer_saving == true,
+						actions = { click = "submit-answer" }, disabled = not editable or detail.answer_saving == true,
+					}),
+					ui.button("Cancel", {
+						key = "cancel-answer", size = "sm", variant = "default",
+						actions = { click = "cancel-answer" }, disabled = detail.answer_saving == true,
+					}),
+				}))
+			else
+				table.insert(card_items, ui.node("row", { key = "open-q-row", gap = "xs", align = "center" }, {
+					ui.badge("Open", "info"),
+					ui.button("Answer", {
+						key = "start-answer", size = "sm", variant = "default",
+						actions = { click = "open-answer=" .. tostring(q_num) },
+						disabled = not editable or pending,
+					}),
+				}))
+			end
+			table.insert(rows, ui.node("col", { key = "q-" .. tostring(q_num), role = "backlog-question-card", gap = "xs" }, card_items))
+		end
+	end
+	if #rows == 0 then
+		return nil
+	end
+	return detail_section("questions", "Questions (" .. tostring(#rows) .. ")", rows)
+end
+
 		append_section(body, records_section("References", task.references))
-		append_section(body, records_section("Documentation", task.documentation))
-		append_section(body, records_section("Decisions", task.decisions))
+		append_section(body, cross_link_section("documentation", "Documentation", task.documentation, "doc-", "open-doc"))
+		append_section(body, cross_link_section("decisions", "Decisions", task.decisions, "decision-", "open-decision"))
 		append_section(body, records_section("Resolved decisions", task.resolvedDecisions))
 		append_section(body, records_section("Decision notices", task.decisionNotices))
 		append_section(body, records_section("Modified files", task.modifiedFiles))
@@ -598,7 +748,7 @@ local function details_view(state: ViewState, deps: Deps, detail: DetailView, si
 		append_section(body, text_section("Implementation plan", task.implementationPlan))
 		append_section(body, text_section("Implementation notes", task.implementationNotes))
 		append_section(body, records_section("Comments", task.comments))
-		append_section(body, records_section("Questions", task.questions))
+		append_section(body, questions_section(state, detail, task, deps.can_write(state), pending))
 		append_section(body, dependency_graph_section(depends_on, blocks))
 		append_section(body, text_section("Final summary", task.finalSummary))
 		append_section(body, workflow_history_section(state, task))
@@ -613,6 +763,20 @@ local function details_view(state: ViewState, deps: Deps, detail: DetailView, si
 					ui.button("Confirm archive", {
 						key = "confirm-archive-btn", variant = "primary", busy = pending,
 						actions = { click = "confirm-archive" }, disabled = not deps.can_write(state) or pending,
+					}),
+					ui.button("Cancel", {
+						key = "cancel-confirm", variant = "default",
+						actions = { click = "cancel-detail-confirm" }, disabled = pending,
+					}),
+				}),
+			}))
+		elseif detail.confirm_action == "demote" then
+			table.insert(actions_body, ui.node("col", { key = "confirm-demote", role = "backlog-detail-confirm", gap = "sm" }, {
+				ui.text("Demote " .. task.id .. " back to Drafts? Moves it off the board and assigns a draft ID."),
+				ui.node("row", { gap = "sm", wrap = true }, {
+					ui.button("Confirm demote", {
+						key = "confirm-demote-btn", variant = "primary", busy = pending,
+						actions = { click = "confirm-demote" }, disabled = not deps.can_write(state) or pending,
 					}),
 					ui.button("Cancel", {
 						key = "cancel-confirm", variant = "default",
@@ -642,6 +806,10 @@ local function details_view(state: ViewState, deps: Deps, detail: DetailView, si
 			}))
 		else
 			table.insert(actions_body, ui.node("row", { key = "danger-row", gap = "sm", wrap = true }, {
+				ui.button("Demote", {
+					key = "demote-task", icon = "edit", variant = "default", busy = pending,
+					actions = { click = "prompt-demote" }, disabled = not deps.can_write(state) or pending,
+				}),
 				ui.button("Archive", {
 					key = "archive-task", icon = "box", variant = "default", busy = pending,
 					actions = { click = "prompt-archive" }, disabled = not deps.can_write(state) or pending,
@@ -896,11 +1064,59 @@ local function column_view(state: ViewState, deps: Deps, column: Column, index: 
 end
 
 local function uses_detail_panel(state: ViewState, cx: BlockCx): boolean
-	return cx.cols >= math.max(115, #state.columns * 27 + 40)
+	if state.mode == "overview" or state.mode == "search" then
+		return false
+	end
+	local sidebar_cols = if state.updated then 15 else 0
+	return cx.cols >= math.max(115 + sidebar_cols, #state.columns * 27 + 40 + sidebar_cols)
+end
+
+local function sidebar_nav_item(active: boolean, key: string, label: string, icon: string, count: number?): Node
+	local children: { Node } = {
+		ui.button(label, {
+			key = key,
+			icon = icon,
+			size = "sm",
+			variant = "quiet",
+			role = if active then "backlog-nav-btn-active" else "backlog-nav-btn",
+			actions = { click = key },
+			grow = 1,
+		}),
+	}
+	if count ~= nil then
+		table.insert(children, ui.node("text", {
+			key = "count",
+			role = if active then "backlog-nav-count-active" else "backlog-nav-count",
+			spans = { ui.span(tostring(count), if active then "accent mono" else "muted mono") },
+		}))
+	end
+	return ui.node("row", {
+		key = "nav-" .. key,
+		role = if active then "backlog-nav-row-active" else "backlog-nav-row",
+		align = "center",
+		justify = "between",
+		gap = "xs",
+		actions = { click = key },
+		w = "100%",
+	}, children)
+end
+
+local function sidebar(state: ViewState): Node
+	local waiting = if state.stats and state.stats.summary.waitingOnHumanCount > 0 then state.stats.summary.waitingOnHumanCount else nil
+	local nav = ui.node("col", { key = "nav", role = "backlog-sidebar-nav", gap = "xs", align = "stretch" }, {
+		sidebar_nav_item(state.mode == "overview", "mode-overview", "Overview", "sliders", waiting),
+		sidebar_nav_item(state.mode == "tasks", "mode-tasks", "Tasks", "tasks", state.count),
+		sidebar_nav_item(state.mode == "milestones", "mode-milestones", "Milestones", "milestone", #state.milestones),
+		sidebar_nav_item(state.mode == "drafts", "mode-drafts", "Drafts", "edit", if state.drafts then #state.drafts else nil),
+		sidebar_nav_item(state.mode == "docs", "mode-docs", "Docs", "layers", if state.docs then #state.docs else nil),
+		sidebar_nav_item(state.mode == "decisions", "mode-decisions", "Decisions", "info", if state.decisions then #state.decisions else nil),
+		sidebar_nav_item(state.mode == "search", "mode-search", "Search", "search", nil),
+	})
+	return ui.node("col", { key = "sidebar", role = "backlog-sidebar", gap = "sm", align = "stretch" }, { nav })
 end
 
 local function toolbar(state: ViewState, deps: Deps): Node
-	local identity = {
+	local identity: { Node } = {
 		ui.node("text", { role = "backlog-project-title", spans = { ui.span(state.name or "Backlog Board", "strong") } }),
 	}
 	local path = state.root or state.directory
@@ -918,12 +1134,34 @@ local function toolbar(state: ViewState, deps: Deps): Node
 		local summary: string
 		if state.updated then
 			local parts: { string } = {}
-			if state.mode == "milestones" then
+			if state.mode == "overview" then
+				local s = state.stats and state.stats.summary
+				if s then
+					table.insert(parts, tostring(s.openTasks) .. " open")
+					table.insert(parts, tostring(math.floor(s.completionPercentage + 0.5)) .. "% done")
+				end
+			elseif state.mode == "search" then
+				local n = if state.global_search_results then #state.global_search_results else 0
+				if data.trim(state.global_search_draft.text) ~= "" then
+					table.insert(parts, tostring(n) .. (if n == 1 then " result" else " results"))
+				else
+					table.insert(parts, "Global search")
+				end
+			elseif state.mode == "milestones" then
 				local active_n = #state.milestones
 				table.insert(parts, tostring(active_n) .. (if active_n == 1 then " milestone" else " milestones"))
 				if #state.archived_milestones > 0 then
 					table.insert(parts, tostring(#state.archived_milestones) .. " archived")
 				end
+			elseif state.mode == "drafts" then
+				local n = if state.drafts then #state.drafts else 0
+				table.insert(parts, tostring(n) .. (if n == 1 then " draft" else " drafts"))
+			elseif state.mode == "docs" then
+				local n = if state.docs then #state.docs else 0
+				table.insert(parts, tostring(n) .. (if n == 1 then " doc" else " docs"))
+			elseif state.mode == "decisions" then
+				local n = if state.decisions then #state.decisions else 0
+				table.insert(parts, tostring(n) .. (if n == 1 then " decision" else " decisions"))
 			else
 				local count_label = if filters.is_active(state.filters)
 					then tostring(state.filtered_count) .. " of " .. tostring(state.count) .. " tasks"
@@ -942,20 +1180,6 @@ local function toolbar(state: ViewState, deps: Deps): Node
 			table.insert(controls, ui.text(ui.span(summary, "muted")))
 		end
 		local detail = state.detail
-		if state.updated and not detail then
-			table.insert(controls, ui.node("row", { key = "mode-switch", role = "backlog-mode-switch", gap = "xs", align = "center" }, {
-				ui.button("Tasks", {
-					key = "mode-tasks", icon = "tasks", size = "sm",
-					variant = if state.mode == "tasks" then "default" else "quiet",
-					actions = { click = "mode-tasks" },
-				}),
-				ui.button("Milestones", {
-					key = "mode-milestones", icon = "milestone", size = "sm",
-					variant = if state.mode == "milestones" then "default" else "quiet",
-					actions = { click = "mode-milestones" },
-				}),
-			}))
-		end
 		table.insert(controls, if detail then action_button("Refresh task", "retry-detail", "r", not detail.data and not detail.error, "refresh")
 			else action_button("Refresh", "refresh", "r", state.loading or state.refreshing, "refresh"))
 		if not detail and state.updated then
@@ -964,6 +1188,23 @@ local function toolbar(state: ViewState, deps: Deps): Node
 					key = "new-milestone", icon = "plus", role = "backlog-new-task", variant = "primary", keys = { "n" },
 					actions = { click = "new-milestone" }, disabled = not deps.can_write(state),
 				}))
+			elseif state.mode == "drafts" then
+				table.insert(controls, ui.button("New draft", {
+					key = "new-draft", icon = "plus", role = "backlog-new-task", variant = "primary", keys = { "n" },
+					actions = { click = "new-draft" }, disabled = not deps.can_write(state),
+				}))
+			elseif state.mode == "docs" then
+				table.insert(controls, ui.button("New doc", {
+					key = "new-doc", icon = "plus", role = "backlog-new-task", variant = "primary", keys = { "n" },
+					actions = { click = "new-doc" }, disabled = not deps.can_write(state),
+				}))
+			elseif state.mode == "decisions" then
+				table.insert(controls, ui.button("New decision", {
+					key = "new-decision", icon = "plus", role = "backlog-new-task", variant = "primary", keys = { "n" },
+					actions = { click = "new-decision" }, disabled = not deps.can_write(state),
+				}))
+			elseif state.mode == "overview" or state.mode == "search" then
+				-- No primary create button in Overview or Search views.
 			else
 				table.insert(controls, ui.button("New task", {
 					key = "new-task", icon = "plus", role = "backlog-new-task", variant = "primary", keys = { "n" },
@@ -972,9 +1213,24 @@ local function toolbar(state: ViewState, deps: Deps): Node
 			end
 		end
 	end
-	return ui.node("row", { key = "toolbar", role = "backlog-toolbar", gap = "md", wrap = true, justify = "between" }, {
-		ui.node("col", { gap = "xs", grow = 1, min = { w = "24ch" } }, identity),
-		ui.node("row", { gap = "sm", wrap = true }, controls),
+	return ui.node("row", { key = "toolbar", role = "backlog-toolbar", gap = "md", wrap = true, align = "center", justify = "between" }, {
+		ui.node("col", { gap = "xs", grow = 1, min = { w = "20ch" } }, identity),
+		ui.node("row", { gap = "sm", wrap = true, align = "center" }, controls),
+	})
+end
+
+local function with_sidebar(state: ViewState, deps: Deps, body: Node): Node
+	if not state.updated then
+		return body
+	end
+	local wrapped_body = table.clone(body)
+	wrapped_body.key = "body"
+	return ui.node("col", { role = "backlog-shell", grow = 1, min = { h = 0 } }, {
+		toolbar(state, deps),
+		ui.node("row", { key = "workspace", role = "backlog-workspace", grow = 1, min = { h = 0 }, align = "stretch" }, {
+			sidebar(state),
+			wrapped_body,
+		}),
 	})
 end
 
@@ -1370,7 +1626,10 @@ local function flow_content(state: ViewState): { Node }
 end
 
 local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: DetailView?): Node
-	local rows = { toolbar(state, deps) }
+	local rows: { Node } = {}
+	if not state.updated then
+		table.insert(rows, toolbar(state, deps))
+	end
 	if state.updated and #state.columns > 0 then
 		for _, node in filter_controls(state) do
 			table.insert(rows, node)
@@ -2030,7 +2289,10 @@ local function milestone_group_view(state: ViewState, deps: Deps, group: Milesto
 end
 
 local function milestones_view(state: ViewState, deps: Deps, detail: DetailView?): Node
-	local rows: { Node } = { toolbar(state, deps) }
+	local rows: { Node } = {}
+	if not state.updated then
+		table.insert(rows, toolbar(state, deps))
+	end
 	if state.updated then
 		local left: { Node } = {}
 		if #state.archived_milestones > 0 or state.milestone_show_archived then
@@ -2198,6 +2460,9 @@ local function picker_view(picker: MovePicker): Node
 end
 
 return {
+	toolbar = toolbar,
+	sidebar = sidebar,
+	with_sidebar = with_sidebar,
 	display_task_date = display_task_date,
 	record_text = record_text,
 	uses_detail_panel = uses_detail_panel,

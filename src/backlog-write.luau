@@ -40,6 +40,56 @@ export type Edit = {
 	before_question: ((data.Details) -> ())?,
 }
 type Finish = (string?, FailureKind?, data.Details?, boolean?) -> ()
+export type DraftOp = {
+	kind: "create" | "promote" | "archive" | "restore" | "delete",
+	id: string?,
+	title: string?,
+	expected_title: string?,
+	expected_archived: boolean?,
+	description: string?,
+	labels: { string }?,
+	assignees: { string }?,
+}
+export type DocOp = {
+	kind: "create" | "edit" | "archive" | "restore" | "delete",
+	id: string?,
+	title: string?,
+	expected_title: string?,
+	expected_archived: boolean?,
+	path: string?,
+	labels: { string }?,
+	clear_labels: boolean?,
+	content: string?,
+	clear_content: boolean?,
+}
+export type DecisionOp = {
+	kind: "create" | "edit" | "accept" | "reject" | "archive" | "restore" | "delete",
+	id: string?,
+	title: string?,
+	expected_title: string?,
+	expected_archived: boolean?,
+	expected_status: string?,
+	status: string?,
+	context: string?,
+	decision: string?,
+	consequences: string?,
+	alternatives: string?,
+}
+export type AnswerOp = {
+	id: string,
+	number: number,
+	answer: string,
+	author: string?,
+}
+export type PromoteAnswerOp = {
+	id: string,
+	number: number,
+}
+export type DemoteOp = {
+	id: string,
+	expected_title: string,
+	expected_status: string?,
+}
 export type Request = {
 	key: string,
 	extra_keys: { string }?,
@@ -49,7 +99,13 @@ export type Request = {
 	move: Move?,
 	reorder: Reorder?,
 	archive: Archive?,
+	answer_op: AnswerOp?,
+	promote_answer_op: PromoteAnswerOp?,
+	demote_op: DemoteOp?,
 	milestone_op: MilestoneOp?,
+	draft_op: DraftOp?,
+	doc_op: DocOp?,
+	decision_op: DecisionOp?,
 	finish: Finish,
 }
 type Queue = { requests: { Request }, pending: { [string]: boolean } }
@@ -73,6 +129,28 @@ end
 
 local function inside(root: string, path: string): boolean
 	return path == root or string.sub(path, 1, #root + 1) == root .. "/"
+end
+
+local function check_record_op(
+	label: string,
+	entry: any,
+	expected_title: string?,
+	expected_archived: boolean?,
+	expected_status: string?
+): string?
+	if type(entry) ~= "table" then
+		return "This " .. label .. " changed or moved since you opened confirmation. Refresh and try again."
+	end
+	if expected_title ~= nil and entry.title ~= expected_title then
+		return "This " .. label .. " was renamed to \"" .. tostring(entry.title) .. "\". Refresh and try again."
+	end
+	if expected_archived ~= nil and (entry.archived == true) ~= expected_archived then
+		return "This " .. label .. " moved between active and archived. Refresh and try again."
+	end
+	if expected_status ~= nil and (type(entry.status) ~= "string" or string.lower(entry.status) ~= string.lower(expected_status)) then
+		return "This " .. label .. " status changed to \"" .. tostring(entry.status) .. "\". Refresh and try again."
+	end
+	return nil
 end
 
 local function check_milestone_op(entry: data.Milestone?, op: MilestoneOp): string?
@@ -540,6 +618,39 @@ local function perform(root: string, request: Request, finish: Finish)
 			elseif request.archive then
 				local last_status = scope.statuses[#scope.statuses]
 				archive_task(request.archive, if type(last_status) == "string" then last_status else nil)
+			elseif request.answer_op then
+				local op = request.answer_op
+				update_task(op.id, function()
+					local args = { executable, "--project", ".", "task", "answer" }
+					if op.author and op.author ~= "" then
+						table.insert(args, "--author=" .. op.author)
+					end
+					table.insert(args, "--")
+					table.insert(args, op.id)
+					table.insert(args, tostring(op.number))
+					table.insert(args, op.answer)
+					write(args, nil)
+				end)
+			elseif request.promote_answer_op then
+				local op = request.promote_answer_op
+				update_task(op.id, function()
+					write({ executable, "--project", ".", "task", "promote-answer", "--", op.id, tostring(op.number) }, nil)
+				end)
+			elseif request.demote_op then
+				local op = request.demote_op
+				update_task(op.id, function(stdout)
+					local record = data.envelope(stdout, "task-view")
+					local task = record and record.task
+					if type(task) ~= "table" or task.title ~= op.expected_title then
+						finish("The task changed. Refresh before demoting it to a draft.", "stale-task")
+						return
+					end
+					if op.expected_status ~= nil and (type(task.status) ~= "string" or string.lower(task.status) ~= string.lower(op.expected_status)) then
+						finish("The task status changed to \"" .. tostring(task.status) .. "\". Refresh before demoting it.", "stale-task")
+						return
+					end
+					write({ executable, "--project", ".", "task", "demote", "--", op.id }, nil)
+				end)
 			elseif request.edit then
 				local edit = request.edit
 				resolve_milestone(edit.milestone, function(id) edit_task(edit, id) end)
@@ -629,6 +740,164 @@ local function perform(root: string, request: Request, finish: Finish)
 						run_milestone_cmd()
 					end)
 				end
+			elseif request.draft_op then
+				local op = request.draft_op
+				local function run_draft_cmd()
+					local args = { executable, "--project", ".", "draft", op.kind }
+					if op.kind == "create" then
+						if op.description and op.description ~= "" then
+							table.insert(args, "--description=" .. op.description)
+						end
+						for _, label in op.labels or {} do
+							table.insert(args, "--label=" .. label)
+						end
+						for _, assignee in op.assignees or {} do
+							table.insert(args, "--assignee=" .. assignee)
+						end
+						table.insert(args, "--")
+						table.insert(args, op.title or "")
+					else
+						table.insert(args, "--")
+						table.insert(args, op.id or "")
+					end
+					write(args, nil)
+				end
+				if op.kind == "create" then
+					run_draft_cmd()
+				else
+					local expect_archived = op.kind == "restore" or op.kind == "delete"
+					local list_args = { executable, "--project", ".", "draft", "list" }
+					if expect_archived then table.insert(list_args, "--archived") end
+					table.insert(list_args, "--json")
+					read(list_args, function(list_stdout)
+						local list = data.drafts(list_stdout, expect_archived)
+						if not list then
+							finish("Could not verify the draft list. Refresh and try again.")
+							return
+						end
+						local matched: data.Task? = nil
+						local target = string.lower(op.id or "")
+						for _, entry in list do
+							if string.lower(entry.id) == target then matched = entry; break end
+						end
+						local err = check_record_op("draft", matched, op.expected_title, expect_archived, nil)
+						if err then finish(err, "stale-task"); return end
+						run_draft_cmd()
+					end)
+				end
+			elseif request.doc_op then
+				local op = request.doc_op
+				local function run_doc_cmd()
+					local args = { executable, "--project", ".", "doc", op.kind }
+					if op.kind == "create" then
+						if op.path and op.path ~= "" then
+							table.insert(args, "--path=" .. op.path)
+						end
+						for _, label in op.labels or {} do
+							table.insert(args, "--label=" .. label)
+						end
+						if op.content and op.content ~= "" then
+							table.insert(args, "--content=" .. op.content)
+						end
+						table.insert(args, "--")
+						table.insert(args, op.title or "")
+					elseif op.kind == "edit" then
+						if op.title and op.title ~= "" then
+							table.insert(args, "--title=" .. op.title)
+						end
+						if op.clear_content then
+							table.insert(args, "--clear-content")
+						elseif op.content and op.content ~= "" then
+							table.insert(args, "--content=" .. op.content)
+						end
+						if op.clear_labels then
+							table.insert(args, "--clear-labels")
+						elseif op.labels and #op.labels > 0 then
+							for _, label in op.labels do
+								table.insert(args, "--label=" .. label)
+							end
+						end
+						table.insert(args, "--")
+						table.insert(args, op.id or "")
+					else
+						table.insert(args, "--")
+						table.insert(args, op.id or "")
+					end
+					write(args, nil)
+				end
+				if op.kind == "create" then
+					run_doc_cmd()
+				else
+					local expect_archived = op.kind == "restore" or op.kind == "delete"
+					local list_args = { executable, "--project", ".", "doc", "list" }
+					if expect_archived then table.insert(list_args, "--archived") end
+					table.insert(list_args, "--json")
+					read(list_args, function(list_stdout)
+						local list = data.documents(list_stdout, expect_archived)
+						if not list then
+							finish("Could not verify the document list. Refresh and try again.")
+							return
+						end
+						local matched: data.Document? = nil
+						local target = string.lower(op.id or "")
+						for _, entry in list do
+							if string.lower(entry.id) == target then matched = entry; break end
+						end
+						local err = check_record_op("document", matched, op.expected_title, expect_archived, nil)
+						if err then finish(err, "stale-task"); return end
+						run_doc_cmd()
+					end)
+				end
+			elseif request.decision_op then
+				local op = request.decision_op
+				local function run_decision_cmd()
+					local args = { executable, "--project", ".", "decision", op.kind }
+					if op.kind == "create" then
+						if op.status and op.status ~= "" then table.insert(args, "--status=" .. op.status) end
+						if op.context and op.context ~= "" then table.insert(args, "--context=" .. op.context) end
+						if op.decision and op.decision ~= "" then table.insert(args, "--decision=" .. op.decision) end
+						if op.consequences and op.consequences ~= "" then table.insert(args, "--consequences=" .. op.consequences) end
+						if op.alternatives and op.alternatives ~= "" then table.insert(args, "--alternatives=" .. op.alternatives) end
+						table.insert(args, "--")
+						table.insert(args, op.title or "")
+					elseif op.kind == "edit" then
+						if op.title and op.title ~= "" then table.insert(args, "--title=" .. op.title) end
+						if op.status and op.status ~= "" then table.insert(args, "--status=" .. op.status) end
+						if op.context ~= nil then table.insert(args, "--context=" .. op.context) end
+						if op.decision ~= nil then table.insert(args, "--decision=" .. op.decision) end
+						if op.consequences ~= nil then table.insert(args, "--consequences=" .. op.consequences) end
+						if op.alternatives ~= nil then table.insert(args, "--alternatives=" .. op.alternatives) end
+						table.insert(args, "--")
+						table.insert(args, op.id or "")
+					else
+						table.insert(args, "--")
+						table.insert(args, op.id or "")
+					end
+					write(args, nil)
+				end
+				if op.kind == "create" then
+					run_decision_cmd()
+				else
+					local expect_archived = op.kind == "restore" or op.kind == "delete"
+					local list_args = { executable, "--project", ".", "decision", "list" }
+					if expect_archived then table.insert(list_args, "--archived") end
+					table.insert(list_args, "--json")
+					read(list_args, function(list_stdout)
+						local list = data.decisions(list_stdout, expect_archived)
+						if not list then
+							finish("Could not verify the decision list. Refresh and try again.")
+							return
+						end
+						local matched: data.Decision? = nil
+						local target = string.lower(op.id or "")
+						for _, entry in list do
+							if string.lower(entry.id) == target then matched = entry; break end
+						end
+						local err = check_record_op("decision", matched, op.expected_title, expect_archived, op.expected_status)
+						if err then finish(err, "stale-task"); return end
+						run_decision_cmd()
+					end)
+				end
 			elseif request.create then
 				local create = request.create
 				local args = { executable, "--project", ".", "task", "create" }
@@ -701,5 +970,6 @@ return {
 	pending = pending,
 	check_archive = check_archive,
 	check_milestone_op = check_milestone_op,
+	check_record_op = check_record_op,
 	plan_reorder = plan_reorder,
 }

@@ -1,0 +1,61 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init sec-ui --defaults >/dev/null && backlog task create --status='To Do' --priority=high -- 'Ship v0.2' >/dev/null && backlog draft create --label=idea -- 'Cache task list' >/dev/null && backlog doc create --path=guides --label=onboarding --content='Welcome to the project.' -- 'Getting Started' >/dev/null && backlog decision create --status=proposed --context='Need persistence' --decision='Use Backlog files' --consequences='Git-friendly history' -- 'Storage Format' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Ship v0.2"
+zoom
+shot board-sidebar
+
+# Drafts: list, create, promote.
+click "[data-id*='mode-drafts']"
+plugins expect "Cache task list"
+shot drafts
+
+click "[data-id*='new-draft']"
+plugins expect "Create draft"
+type "Try dark badges"
+click "[data-id*='submit-draft']"
+plugins expect "2 drafts"
+
+click "[data-id*='draft-DRAFT-2.row.right.promote']"
+plugins expect "Confirm promote"
+click "[data-id*='confirm-ok']"
+plugins expect "1 draft"
+
+# Docs: list, detail, edit.
+click "[data-id*='mode-docs']"
+plugins expect "Getting Started"
+shot docs
+
+click "[data-id*='doc-doc-1.row.right.open']"
+plugins expect "Welcome to the project."
+shot doc-detail
+
+click "[data-id*='edit-section-doc']"
+plugins expect "Save changes"
+click "[data-id*='cancel-doc']"
+plugins expect "Welcome to the project."
+click "[data-id*='close-section-detail']"
+plugins expect "Getting Started"
+
+# Decisions: list, detail, accept, status filter.
+click "[data-id*='mode-decisions']"
+plugins expect "Storage Format"
+shot decisions
+
+click "[data-id*='dec-decision-1.row.right.open']"
+plugins expect "Need persistence"
+plugins expect "Use Backlog files"
+shot decision-detail
+
+click "[data-id*='close-section-detail']"
+plugins expect "Archive"
+click "[data-id*='dec-decision-1.row.right.accept']"
+plugins expect "Confirm accept"
+click "[data-id*='confirm-ok']"
+plugins expect "accepted"
+click "[data-id*='dec-st-proposed']"
+plugins expect "No decisions yet"
+click "[data-id*='dec-st-accepted']"
+plugins expect "Storage Format"

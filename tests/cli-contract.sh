@@ -184,4 +184,108 @@ backlog --project . task view "$REASSIGN_ID" --json | node -e '
 '
 backlog --project . milestone delete -- "m-0" >/dev/null
 
+# 12. Draft, doc, and decision lifecycles (including flags before -- on edit commands).
+backlog --project . draft create --description="Sketch" --label=idea --assignee=@alice -- "Draft idea" >/dev/null
+DRAFT_ID="$(backlog --project . draft list --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "draft-list" || d.drafts.length !== 1) throw new Error("unexpected draft list");
+  console.log(d.drafts[0].id);
+')"
+backlog --project . draft archive -- "$DRAFT_ID" >/dev/null
+backlog --project . draft list --archived --json | DRAFT_ID="$DRAFT_ID" node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (!d.drafts.some(x => x.id === process.env.DRAFT_ID)) throw new Error("draft archive failed");
+'
+backlog --project . draft restore -- "$DRAFT_ID" >/dev/null
+backlog --project . draft promote -- "$DRAFT_ID" >/dev/null
+backlog --project . task list --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (!d.tasks.some(t => t.title === "Draft idea")) throw new Error("draft promote failed");
+'
+backlog --project . draft create -- "Delete draft" >/dev/null
+DEL_DRAFT_ID="$(backlog --project . draft list --json | node -e '
+  console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).drafts.find(x => x.title === "Delete draft").id);
+')"
+backlog --project . draft archive -- "$DEL_DRAFT_ID" >/dev/null
+backlog --project . draft delete -- "$DEL_DRAFT_ID" >/dev/null
+
+backlog --project . doc create --path=guides --label=onboarding --content="# Start" -- "Getting Started" >/dev/null
+DOC_ID="$(backlog --project . doc list --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "document-list" || d.documents.length !== 1) throw new Error("unexpected doc list");
+  console.log(d.documents[0].id);
+')"
+backlog --project . doc edit --title="Quick Start" --content="# Updated" --label=guide -- "$DOC_ID" >/dev/null
+backlog --project . doc view "$DOC_ID" --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "document-view") throw new Error("unexpected doc view");
+  if (d.document.title !== "Quick Start" || !d.document.content.includes("Updated")) throw new Error("doc edit failed: " + JSON.stringify(d.document));
+'
+backlog --project . doc edit --clear-labels --clear-content -- "$DOC_ID" >/dev/null
+backlog --project . doc view "$DOC_ID" --json | node -e '
+  const doc = JSON.parse(require("fs").readFileSync(0, "utf8")).document;
+  if ((doc.labels && doc.labels.length > 0) || (doc.content && doc.content.trim() !== "")) throw new Error("doc clear failed: " + JSON.stringify(doc));
+'
+backlog --project . doc archive -- "$DOC_ID" >/dev/null
+backlog --project . doc list --archived --json | DOC_ID="$DOC_ID" node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (!d.documents.some(x => x.id === process.env.DOC_ID)) throw new Error("doc archive failed");
+'
+backlog --project . doc restore -- "$DOC_ID" >/dev/null
+backlog --project . doc archive -- "$DOC_ID" >/dev/null
+backlog --project . doc delete -- "$DOC_ID" >/dev/null
+
+backlog --project . decision create --status=proposed --context="Need DB" --decision="Use SQLite" --consequences="Simple ops" -- "Storage Engine" >/dev/null
+DEC_ID="$(backlog --project . decision list --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "decision-list" || d.decisions.length !== 1) throw new Error("unexpected decision list");
+  console.log(d.decisions[0].id);
+')"
+backlog --project . decision edit --title="Local Storage" --alternatives="Postgres" -- "$DEC_ID" >/dev/null
+backlog --project . decision view "$DEC_ID" --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "decision-view") throw new Error("unexpected decision view");
+  if (d.decision.title !== "Local Storage" || !d.decision.content.includes("SECTION:ALTERNATIVES:BEGIN")) throw new Error("decision edit failed: " + JSON.stringify(d.decision));
+'
+backlog --project . decision accept -- "$DEC_ID" >/dev/null
+backlog --project . decision view "$DEC_ID" --json | node -e '
+  const dec = JSON.parse(require("fs").readFileSync(0, "utf8")).decision;
+  if (dec.status.toLowerCase() !== "accepted") throw new Error("decision accept failed: " + JSON.stringify(dec));
+'
+backlog --project . decision reject -- "$DEC_ID" >/dev/null
+backlog --project . decision view "$DEC_ID" --json | node -e '
+  const dec = JSON.parse(require("fs").readFileSync(0, "utf8")).decision;
+  if (dec.status.toLowerCase() !== "rejected") throw new Error("decision reject failed: " + JSON.stringify(dec));
+'
+backlog --project . decision archive -- "$DEC_ID" >/dev/null
+backlog --project . decision list --archived --json | DEC_ID="$DEC_ID" node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (!d.decisions.some(x => x.id === process.env.DEC_ID)) throw new Error("decision archive failed");
+'
+backlog --project . decision restore -- "$DEC_ID" >/dev/null
+backlog --project . decision archive -- "$DEC_ID" >/dev/null
+backlog --project . decision delete -- "$DEC_ID" >/dev/null
+
+# 13. Task answer, promote-answer, demote, and global search.
+backlog --project . task create --status="To Do" -- "Question host" >/dev/null
+Q_ID="$(backlog --project . task list --json | node -e '
+  console.log(JSON.parse(require("fs").readFileSync(0, "utf8")).tasks.find(t => t.title === "Question host").id);
+')"
+backlog --project . task ask "$Q_ID" "Which cache?" >/dev/null
+backlog --project . task answer --author=@tester -- "$Q_ID" 1 "Use LRU" >/dev/null
+backlog --project . task promote-answer -- "$Q_ID" 1 >/dev/null
+backlog --project . task view "$Q_ID" --json | node -e '
+  const q = JSON.parse(require("fs").readFileSync(0, "utf8")).task.questions[0];
+  if (!q.answer || q.answer.body !== "Use LRU" || !q.decisionId) throw new Error("answer/promote failed: " + JSON.stringify(q));
+'
+backlog --project . search "LRU" --type=decision --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (d.schemaVersion !== 2 || d.kind !== "search" || d.results.length < 1 || d.results[0].type !== "decision") throw new Error("search failed: " + JSON.stringify(d));
+'
+backlog --project . task demote -- "$Q_ID" >/dev/null
+backlog --project . draft list --json | node -e '
+  const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  if (!d.drafts.some(x => x.title === "Question host")) throw new Error("demote failed");
+'
+
 echo "CLI contract checks passed."

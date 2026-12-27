@@ -1,6 +1,6 @@
 # Backlog Board for Tern
 
-Backlog Board opens a native pane for a [Backlog.md](https://github.com/MrLesk/Backlog.md) project—with **List**, **Board**, **Flow**, and **Milestones** views—without running a web server or separate task database. Backlog.md owns persistence, ordering, validation, and project automation.
+Backlog Board opens a native pane for a [Backlog.md](https://github.com/MrLesk/Backlog.md) project—with **Overview**, **Tasks** (`List`, `Board`, `Flow`), **Milestones**, **Drafts**, **Docs**, **Decisions**, and **Global Search**—without running a web server or separate task database. Backlog.md owns persistence, ordering, validation, and project automation.
 
 Tested against **Tern 1.0.2** and **Backlog.md 2.0.5–2.0.6**.
 
@@ -8,23 +8,35 @@ Tested against **Tern 1.0.2** and **Backlog.md 2.0.5–2.0.6**.
 
 ## Features
 
+- **Left sidebar navigation:** Compact full-width sidebar beneath the repo header with live counts for **Overview** (waiting-on-you badge), **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, and **Search**.
+- **Overview & Statistics:** Powered by `backlog statistics --json`—KPI cards (`Open`, `Ready`, `In progress`, `Blocked`, `Waiting on you`, `Completion`, `Open bugs`, `Overdue`, `Due soon`, `Drafts`, `AC checked`, `DoD checked`), **Waiting on you** (`Open questions`, `Proposed decisions`, `Drafts`), **Bottlenecks** (`Top unblockers`, `Blocked`, `Overdue`, `Stalled WIP`) with clickable `Open` actions, and status/priority breakdown chips.
 - **List, Board, and Flow views:** Switch between **List** (collapsible status groups plus **Active / Completed / Archived** tabs), **Board** (equal-height, full-pane Kanban columns with status glyphs, count badges, same-column drag/`Shift+↑↓` reordering, and completion readout), and **Flow** (`Milestone` sub-bar with `Ready / In progress / Waiting` counters, `Now → 1 step away` dependency-chain stages, `Independent tasks` grid, and a pinned **Recommended** footer).
-- **Milestones view:** Toggle between **Tasks** and **Milestones** in the toolbar to group tasks by milestone (plus **No milestone**), track progress and due dates, expand/collapse groups, show archived milestones, and create, rename, archive, remove (`Clear`, `Keep`, or `Reassign`), restore, or permanently delete milestones.
+- **Milestones view:** Group tasks by milestone (plus **No milestone**), track progress and due dates, expand/collapse groups, show archived milestones, and create, rename, archive, remove (`Clear`, `Keep`, or `Reassign`), restore, or permanently delete milestones.
+- **Drafts, Docs & Decisions:** Full active/archived browsing, search, create, and lifecycle actions (**Draft** create/promote/archive/restore/delete; **Doc** table list, two-column detail view with `Properties` card, create/edit/archive/restore/delete; **Decision** table list with status glyphs and `All / Proposed / Accepted / Rejected / Superseded` filters, two-column detail view with `ON THIS PAGE` and `Properties` card, create/edit/accept/reject/archive/restore/delete).
+- **Global Search:** Cross-entity search powered by `backlog search --json` across **Tasks**, **Docs**, and **Decisions** with type filter pills.
+- **Interactive Q&A & Cross-links:** Answer open task questions inline (`task answer`), promote answered questions straight to proposed decisions (`task promote-answer`), demote tasks back to drafts (`task demote`), and jump across clickable `referencedBy`, `lineage`, `supersededBy`, documentation, and decision links.
 - **Scannable cards & native icons:** Tern built-in icons across toolbars, views, and actions; signal-bar priority icons; squared `type` tags; rounded `#label` pills; resolved milestone names; footer date/progress with compact `⊘` blocked icon and assignees.
-- **Detail view & side drawer:** Switches automatically between side drawer on wide panes, full-pane view on medium panes, and status tabs on narrow splits. Shows properties, `Blocked by TASK-xxx` line, clickable **Dependency graph** (`Depends on` / `Blocks`), checklists, links, documentation, decisions, subtasks, plans, notes, comments, questions, final summary, and collapsible workflow history.
+- **Detail view & side drawer:** Side drawer on wide panes in **Tasks**; full-pane detail views on medium splits, narrow tabbed splits, and when jumping from **Overview** or **Search**.
 - **Full create & edit forms:** Sticky header (`Save changes`, `More fields`, `Cancel`), grouped extra fields, draft creation, add/remove list rows, inline validation errors pinned at the top, and keyboard shortcuts (`⌘↵` / `Ctrl+Enter` to save, `Escape` to cancel).
-- **Search & filters:** Instant client-side search (`/`), **Ready** toggle, **Clear filters**, and collapsible dropdown filters for **Status**, **Exclude status**, **Assignee**, **Labels**, **Type**, **Priority**, and **Milestone**.
-- **Safe sync & writes:** 10-second background polling (skips unchanged renders and refreshes active List scopes), serialized per-checkout write queue, linked-worktree and symlink checks, precondition checks before archiving/deleting tasks or mutating milestones, 3-way conflict merging with normalized fields, assignment takeover confirmation, and partial-save recovery for multi-command Definition of Done edits.
+- **Safe sync & writes:** 10-second background polling (skips unchanged renders and refreshes active List/section scopes), serialized per-checkout write queue, linked-worktree and symlink checks, precondition checks before mutating tasks, milestones, drafts, docs, or decisions, 3-way conflict merging with normalized fields, assignment takeover confirmation, and partial-save recovery for multi-command Definition of Done edits.
 
 ## Screenshots
+
+| Overview | Global Search |
+| --- | --- |
+| ![Overview view](assets/overview.png) | ![Global Search view](assets/search.png) |
 
 | List | Flow |
 | --- | --- |
 | ![List view](assets/list.png) | ![Flow view](assets/flow.png) |
 
-| Milestones | Task Detail Drawer |
+| Milestones | Docs |
 | --- | --- |
-| ![Milestones view](assets/milestones.png) | ![Task detail drawer](assets/detail.png) |
+| ![Milestones view](assets/milestones.png) | ![Docs view](assets/docs.png) |
+
+| Decisions | Decision Detail |
+| --- | --- |
+| ![Decisions view](assets/decisions.png) | ![Decision detail view](assets/decision-detail.png) |
 
 ## Installation
 
@@ -51,17 +63,18 @@ Focus a terminal in an initialized Backlog.md checkout and choose **Open Backlog
 
 | Action | Control |
 | --- | --- |
+| Switch section | Click **Overview**, **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, or **Search** in the left sidebar |
 | Navigate columns and cards | Arrow keys (Board view) |
-| Inspect a task | Click its card/row or press `Enter` |
-| Create a task | **New task** or `N` (project default status); **+** or **Add card** (lane status). Toggle **Create on board / Create in drafts** for drafts. |
-| Edit task fields | Open an active task and click **Edit** or press `E` |
-| Archive or delete a task | Open an active task and use **Archive** or **Delete** under **Actions** (both ask for confirmation; **Delete** archives first, then permanently deletes, and warns on completed history) |
-| Search and filter | Press `/` to focus search, toggle **Ready**, or click **Filter** for Status, Exclude status, Assignee, Labels, Type, Priority, and Milestone dropdowns |
+| Inspect an item | Click its card/row or press `Enter` |
+| Create an item | **New task / milestone / draft / doc / decision** or `N` (when in a creatable section); **+** or **Add card** for a lane status |
+| Edit task / doc / decision | Open an active record and click **Edit** or press `E` |
+| Answer or promote a question | Open a task with an open question, click **Answer** inline, then **Promote to decision** |
+| Demote, archive, or delete | Open an active task/doc/decision and use **Demote**, **Archive**, or **Delete** (all ask for confirmation) |
+| Search and filter | Press `/` to focus search (local in active section, or cross-entity in **Search**) |
 | Save / cancel form | `⌘↵` / `Ctrl+Enter` to save, `Escape` to cancel |
 | Change status | Drag to another column, press `M` for the destination picker (Board view), or change Status in the edit form |
 | Reorder within a column | Drag a card to another position in the same column, or press `Shift+↑` / `Shift+↓` (Board view) |
 | Switch task view | Click **List**, **Board**, or **Flow** in the filter bar (in **List**, toggle **Active**, **Completed**, or **Archived**) |
-| Switch to Milestones | Click **Milestones** in the toolbar to group tasks by milestone and create, rename, archive, remove (`Clear`, `Keep`, or `Reassign`), restore, or delete milestones |
 | Refresh | **Refresh** or `R` (plus automatic 10-second polling) |
 | Close details or picker | `Escape` |
 
@@ -71,16 +84,17 @@ Focus a terminal in an initialized Backlog.md checkout and choose **Open Backlog
 - **References, documentation, decisions, and modified files** use add/remove item rows (any pending text in the entry input is committed on save).
 - **Acceptance criteria and Definition of Done** use `- [ ]` and `- [x]` lines. New tasks inherit project Definition of Done defaults when that field is blank; entering items replaces those defaults.
 - **Clearing fields:** Empty list fields clear existing entries on edit. Priority cannot be cleared because Backlog.md provides no clear flag.
-- **Questions and comments:** Available under **More fields** when editing a task. Ask a question before saving other field changes.
+- **Questions and comments:** Available under **More fields** when editing a task. Open questions can be answered inline on the task detail view and promoted to proposed decisions.
 - **Concurrent edits:** Non-overlapping changes (including parallel list additions) merge automatically. Conflicts prompt you to choose **Keep mine** or **Use saved**. Assignment takeovers reported by Backlog.md require clicking **Confirm assignment change**.
 - **Partial or uncertain writes:** Timeouts or abnormal exits pause resubmission until you review the refreshed task or matching drafts/tasks. If a multi-command Definition of Done edit commits its main changes but fails to apply check states, the committed comment draft is cleared and retrying sends only the remaining check-state flags.
 
 ## Trust & Safety
 
-Open the board only from a checkout you trust. Task and milestone operations execute Backlog.md directly in the checkout shown in the pane, whose configuration may enable Git hooks or automatic commits. To edit a task visible from another branch or linked worktree, open the board from the checkout containing that task's local file.
+Open the board only from a checkout you trust. Task, milestone, draft, doc, and decision operations execute Backlog.md directly in the checkout shown in the pane, whose configuration may enable Git hooks or automatic commits. To edit a task visible from another branch or linked worktree, open the board from the checkout containing that task's local file.
 
 ## Known Limitations
 
+- **Draft detail/edit view** is not yet available because Backlog.md 2.0.6 does not support `--json` on `draft view`.
 - **Unrecognized statuses** are displayed in a separate read-only column.
 - **Pane reuse** by canonical project root is not yet available from Tern's window pane API, so running **Open Backlog Board** opens a new pane.
 
@@ -105,8 +119,10 @@ tern plugin test /absolute/path/to/tern-backlog --out /tmp/tern-backlog-out
   - `tests/search-filters.txt` — search (`/`), `Clear filters`, filter strip, and `Ready` toggle.
   - `tests/milestones.txt` — Milestones view, creation, archiving, showing archived, and permanent deletion.
   - `tests/list-flow.txt` — List view (`Active / Completed / Archived`), Flow dependency chains (`Now → 1 step away → 2 steps away`), `Independent tasks`, and `Recommended` footer click.
-- **`tests/cli-contract.sh`** — verifies the Backlog.md 2.0.5–2.0.6 CLI contract in a temporary Git repo (normalization, subtask IDs, AC/DoD round-trips, assignment takeover, archive/delete, milestones including reassign, and linked worktrees).
-- **`tests/conflict-logic.luau`** — Luau unit tests covering merge/normalization, `statuses_array`, UTF-16 cursor navigation, `takeover_revision`, partial-save recovery, `check_archive`, `check_milestone_op`, `plan_reorder`, milestone helpers/validation, and Flow graph logic.
+  - `tests/sections.txt` — Drafts (create/promote), Docs (table list/detail/edit), and Decisions (table list/two-column detail/accept/status filter).
+  - `tests/overview-search.txt` — Overview KPIs and waiting-on-you links, Global Search, Decision detail archive action, inline question answer, and promote-to-decision.
+- **`tests/cli-contract.sh`** — verifies the Backlog.md 2.0.5–2.0.6 CLI contract in a temporary Git repo (normalization, subtask IDs, AC/DoD round-trips, assignment takeover, archive/delete, milestones including reassign, draft/doc/decision lifecycles, `answer`, `promote-answer`, `demote`, `search`, and linked worktrees).
+- **`tests/conflict-logic.luau`** — Luau unit tests covering merge/normalization, `statuses_array`, UTF-16 cursor navigation, `takeover_revision`, partial-save recovery, `check_archive`, `check_milestone_op`, `check_record_op`, `plan_reorder`, milestone helpers/validation, Flow graph logic, Draft/Doc/Decision parsers/filters/forms, `search_results`, and `statistics`.
 
 ## License
 

@@ -1,0 +1,45 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init ov-ui --defaults >/dev/null && backlog task create --status='To Do' --priority=high --type=bug -- 'Fix login' >/dev/null && backlog task ask TASK-001 'Keep session cookie?' >/dev/null && backlog task create --status='To Do' --dep=TASK-001 -- 'Ship auth' >/dev/null && backlog doc create --content='Notes for login' -- 'Auth Guide' >/dev/null && backlog decision create --status=proposed --context='Security' --decision='HttpOnly cookies' -- 'Cookie Policy' >/dev/null && backlog draft create -- 'SSO idea' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Fix login"
+zoom
+
+# Overview tab with KPIs, waiting-on-you, and bottlenecks.
+click "[data-id*='mode-overview']"
+plugins expect "Waiting on you"
+plugins expect "Keep session cookie?"
+plugins expect "Proposed decisions (1)"
+plugins expect "Top unblockers"
+shot overview
+
+# Global search tab with query and type filtering.
+click "[data-id*='mode-search']"
+plugins expect "Type to search"
+click "[data-id*='global-search']"
+type "cookie"
+plugins expect "Cookie Policy"
+shot global-search
+
+# Open decision from search results, verify Archive button in detail header.
+click "[data-id*='res-1-decision-1.open']"
+plugins expect "HttpOnly cookies"
+plugins expect "Archive"
+click "[data-id*='close-section-detail']"
+plugins expect "Cookie Policy"
+
+# Open task from Overview, answer its open question, and promote answer to a decision.
+click "[data-id*='mode-overview']"
+plugins expect "Keep session cookie?"
+click "[data-id*='wait-q.item-1.open']"
+plugins expect "Answer"
+click "[data-id*='start-answer']"
+plugins expect "Submit answer"
+click "[data-id*='answer-input']"
+type "Yes HttpOnly"
+click "[data-id*='submit-answer']"
+plugins expect "Promote to decision"
+shot task-qa
+click "[data-id*='promote-q']"
+plugins expect "decision-2"

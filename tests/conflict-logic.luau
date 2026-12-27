@@ -7,6 +7,7 @@ local filters = require("../src/backlog-filter")
 local writes = require("../src/backlog-write")
 local ms_helpers = require("../src/backlog-milestone")
 local flow = require("../src/backlog-flow")
+local records = require("../src/backlog-records")
 
 local function check(key, base, draft, saved, previous_conflict, expected, conflict)
 	local value, has_conflict = merge.field(key, base, draft, saved, previous_conflict)
@@ -453,6 +454,145 @@ do
 	}, { "To Do", "In Progress", "Done" })
 	assert(cyc_summary.ready == 0 and cyc_summary.waiting == 2 and #cyc_summary.chain_stages == 1 and cyc_summary.chain_stages[1].is_cycle == true)
 	assert(cyc_summary.recommended == nil)
+end
+
+-- Drafts, Docs, and Decisions parsers, filters, forms, and preconditions.
+do
+	local draft_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "draft-list",
+		drafts = {
+			{ id = "DRAFT-1", title = "Try caching", status = "Draft", labels = { "perf" }, acceptanceCriteriaCompleted = 0, acceptanceCriteriaCount = 0 },
+		},
+	})
+	local parsed_drafts = data.drafts(draft_json, false)
+	assert(parsed_drafts and #parsed_drafts == 1 and parsed_drafts[1].id == "DRAFT-1" and parsed_drafts[1].archived == false)
+	local archived_drafts = data.drafts(draft_json, true)
+	assert(archived_drafts and archived_drafts[1].archived == true)
+	assert(data.drafts(tern.json.encode({ schemaVersion = 2, kind = "task-list", drafts = {} }), false) == nil)
+
+	local doc_list_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "document-list",
+		documents = {
+			{ id = "doc-1", title = "Architecture", path = "guides/arch.md", labels = { "design" } },
+			{ id = "doc-2", title = "Runbook", path = "ops/runbook.md", labels = { "ops" } },
+		},
+	})
+	local parsed_docs = data.documents(doc_list_json, false)
+	assert(parsed_docs and #parsed_docs == 2 and parsed_docs[1].id == "doc-1" and parsed_docs[1].archived == false)
+	assert(#records.filter_docs(parsed_docs, "design") == 1)
+	assert(#records.filter_docs(parsed_docs, "runbook.md") == 1)
+	assert(#records.filter_docs(parsed_docs, "missing") == 0)
+
+	local doc_view_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "document-view",
+		document = { id = "doc-1", title = "Architecture", path = "guides/arch.md", labels = { "design" }, archived = false, content = "# Hello" },
+	})
+	local doc_detail = data.document_details(doc_view_json, "doc-1")
+	assert(doc_detail and doc_detail.content == "# Hello" and doc_detail.archived == false)
+	assert(data.document_details(doc_view_json, "doc-999") == nil)
+
+	local dec_list_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "decision-list",
+		decisions = {
+			{ id = "decision-1", title = "Use Luau", status = "proposed" },
+			{ id = "decision-2", title = "Use Git", status = "accepted" },
+		},
+	})
+	local parsed_decs = data.decisions(dec_list_json, false)
+	assert(parsed_decs and #parsed_decs == 2 and parsed_decs[1].id == "decision-1")
+	assert(#records.filter_decisions(parsed_decs, "", "accepted") == 1)
+	assert(#records.filter_decisions(parsed_decs, "luau", "") == 1)
+	assert(#records.filter_decisions(parsed_decs, "luau", "accepted") == 0)
+
+	local adr_body = "<!-- SECTION:CONTEXT:BEGIN -->\nNeed fast UI\n<!-- SECTION:CONTEXT:END -->\n\n<!-- SECTION:DECISION:BEGIN -->\nUse Tern native blocks\n<!-- SECTION:DECISION:END -->\n\n<!-- SECTION:CONSEQUENCES:BEGIN -->\nTiny bundle\n<!-- SECTION:CONSEQUENCES:END -->"
+	assert(records.extract_section(adr_body, "CONTEXT") == "Need fast UI")
+	assert(records.extract_section(adr_body, "DECISION") == "Use Tern native blocks")
+	assert(records.extract_section(adr_body, "CONSEQUENCES") == "Tiny bundle")
+	assert(records.extract_section(adr_body, "ALTERNATIVES") == "")
+
+	local dec_view_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "decision-view",
+		decision = { id = "decision-1", title = "Use Luau", status = "proposed", archived = false, content = adr_body },
+	})
+	local dec_detail = data.decision_details(dec_view_json, "decision-1")
+	assert(dec_detail and dec_detail.title == "Use Luau")
+	assert(data.decision_details(dec_view_json, "decision-2") == nil)
+
+	assert(#records.filter_drafts(parsed_drafts, "perf") == 1)
+	assert(#records.filter_drafts(parsed_drafts, "nope") == 0)
+
+	-- Draft form validation
+	local df = records.new_draft_form()
+	local _, _, _, _, df_err = records.validate_draft_form(df)
+	assert(df_err ~= nil)
+	df.title = { text = "  Idea  ", cursor = 8 }
+	df.labels = { text = "a, b, ", cursor = 6 }
+	local dt, _, dl, _, ok_df_err = records.validate_draft_form(df)
+	assert(ok_df_err == nil and dt == "Idea" and #dl == 2 and dl[1] == "a" and dl[2] == "b")
+
+	-- Doc form validation (including path traversal rejection and clear_content)
+	local docf = records.new_doc_form("create")
+	docf.title = { text = "Guide", cursor = 5 }
+	docf.path = { text = "../escape", cursor = 9 }
+	local _, _, _, _, _, path_err = records.validate_doc_form(docf)
+	assert(path_err ~= nil)
+	docf.path = { text = "/abs/path", cursor = 9 }
+	local _, _, _, _, _, abs_err = records.validate_doc_form(docf)
+	assert(abs_err ~= nil)
+	local edit_docf = records.new_doc_form("edit", doc_detail)
+	edit_docf.content = { text = "   ", cursor = 3 }
+	local _, _, _, edit_content, clear_content, edit_err = records.validate_doc_form(edit_docf)
+	assert(edit_err == nil and edit_content == nil and clear_content == true)
+
+	-- Decision form validation
+	local decf = records.new_decision_form("edit", dec_detail)
+	assert(decf.context.text == "Need fast UI" and decf.decision.text == "Use Tern native blocks")
+	decf.title = { text = "", cursor = 0 }
+	local _, _, _, _, _, dec_err = records.validate_decision_form(decf)
+	assert(dec_err ~= nil)
+
+	-- check_record_op preconditions
+	assert(writes.check_record_op("decision", nil, "Use Luau", false, "proposed") ~= nil)
+	assert(writes.check_record_op("decision", { title = "Renamed", archived = false, status = "proposed" }, "Use Luau", false, "proposed") ~= nil)
+	assert(writes.check_record_op("decision", { title = "Use Luau", archived = true, status = "proposed" }, "Use Luau", false, "proposed") ~= nil)
+	assert(writes.check_record_op("decision", { title = "Use Luau", archived = false, status = "accepted" }, "Use Luau", false, "proposed") ~= nil)
+	assert(writes.check_record_op("decision", { title = "Use Luau", archived = false, status = "proposed" }, "Use Luau", false, "proposed") == nil)
+end
+
+-- Search results and statistics parsers.
+do
+	local search_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "search",
+		results = {
+			{ type = "task", data = { id = "TASK-1", title = "Fix bug", status = "To Do" } },
+			{ type = "document", data = { id = "doc-1", title = "Spec" } },
+			{ type = "decision", data = { id = "decision-1", title = "Use SQLite", status = "proposed" } },
+		},
+	})
+	local sres = data.search_results(search_json)
+	assert(sres and #sres == 3 and sres[1].type == "task" and sres[2].type == "document" and sres[3].type == "decision")
+	assert(data.search_results(tern.json.encode({ schemaVersion = 2, kind = "wrong", results = {} })) == nil)
+	assert(data.search_results(tern.json.encode({ schemaVersion = 2, kind = "search", results = { { type = "bogus", data = { id = "x", title = "y" } } } })) == nil)
+
+	local stats_json = tern.json.encode({
+		schemaVersion = 2,
+		kind = "statistics",
+		summary = { totalTasks = 5, openTasks = 3, readyCount = 2, inProgressCount = 1, blockedCount = 1, waitingOnHumanCount = 2, completionPercentage = 40 },
+		waiting = { total = 2, openQuestionsCount = 1, proposedDecisionsCount = 1, draftCount = 0, questions = { { id = "TASK-1", body = "Which?" } }, decisions = { { id = "decision-1", title = "DB", status = "proposed" } }, drafts = {} },
+		bottlenecks = { unblockers = { total = 1, items = { { id = "TASK-1", title = "Base" } } } },
+		distributions = { statusOrder = { "To Do", "Done" }, statusCounts = { ["To Do"] = 3, Done = 2 }, priorityOrder = { "high" }, priorityCounts = { high = 1 } },
+		rigor = { acceptanceCriteria = { checked = 1, total = 2, percentage = 50 }, definitionOfDone = { checked = 0, total = 0, percentage = 0 } },
+	})
+	local st = data.statistics(stats_json)
+	assert(st and st.summary.openTasks == 3 and st.summary.waitingOnHumanCount == 2 and st.waiting.openQuestionsCount == 1)
+	assert(st.bottlenecks.unblockers.total == 1 and st.rigor.acceptanceCriteria.percentage == 50)
+	assert(data.statistics(tern.json.encode({ schemaVersion = 2, kind = "task-list" })) == nil)
 end
 
 return true

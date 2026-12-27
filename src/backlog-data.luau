@@ -38,6 +38,40 @@ export type Milestone = {
 	isCompleted: boolean?,
 	archived: boolean?,
 }
+export type Document = {
+	id: string,
+	title: string,
+	path: string?,
+	labels: { string }?,
+	createdAt: string?,
+	updatedAt: string?,
+	archived: boolean?,
+}
+export type ReferencedBy = {
+	tasks: { any }?,
+	documents: { any }?,
+	decisions: { any }?,
+}
+export type DocumentDetails = Document & {
+	content: string?,
+	capabilities: { [string]: any }?,
+	referencedBy: ReferencedBy?,
+}
+export type Decision = {
+	id: string,
+	title: string,
+	status: string,
+	date: string?,
+	supersededBy: string?,
+	updatedAt: string?,
+	archived: boolean?,
+}
+export type DecisionDetails = Decision & {
+	content: string?,
+	capabilities: { [string]: any }?,
+	lineage: { supersedes: { any }? }?,
+	referencedBy: ReferencedBy?,
+}
 export type Details = {
 	id: string,
 	title: string,
@@ -294,6 +328,252 @@ local function milestones(stdout: string, archived: boolean?): { Milestone }?
 	return result
 end
 
+local function drafts(stdout: string, archived: boolean?): { Task }?
+	local record = envelope(stdout, "draft-list")
+	if not record or not array(record.drafts) then
+		return nil
+	end
+	local seen = {}
+	local result: { Task } = {}
+	for _, entry in record.drafts do
+		if not valid_common_task(entry) or not string.match(entry.id, "^[%w][%w.%-]*$") or seen[entry.id]
+			or not count(entry.acceptanceCriteriaCompleted) or not count(entry.acceptanceCriteriaCount)
+		then
+			return nil
+		end
+		seen[entry.id] = true
+		entry.archived = if entry.archived ~= nil then entry.archived else (archived == true)
+		table.insert(result, entry)
+	end
+	return result
+end
+
+local function valid_doc_common(doc: any): boolean
+	return type(doc) == "table" and type(doc.id) == "string" and type(doc.title) == "string"
+		and optional_string(doc.path) and optional_strings(doc.labels)
+		and optional_string(doc.createdAt) and optional_string(doc.updatedAt)
+		and optional_boolean(doc.archived)
+end
+
+local function documents(stdout: string, archived: boolean?): { Document }?
+	local record = envelope(stdout, "document-list")
+	if not record or not array(record.documents) then
+		return nil
+	end
+	local seen = {}
+	local result: { Document } = {}
+	for _, entry in record.documents do
+		if not valid_doc_common(entry) or seen[entry.id] then
+			return nil
+		end
+		seen[entry.id] = true
+		entry.archived = if entry.archived ~= nil then entry.archived else (archived == true)
+		table.insert(result, entry)
+	end
+	return result
+end
+
+local function document_details(stdout: string, id: string): DocumentDetails?
+	local record = envelope(stdout, "document-view")
+	local doc = record and record.document
+	if not valid_doc_common(doc) or doc.id ~= id or not optional_string(doc.content) then
+		return nil
+	end
+	return doc
+end
+
+local function valid_decision_common(dec: any): boolean
+	return type(dec) == "table" and type(dec.id) == "string" and type(dec.title) == "string"
+		and type(dec.status) == "string" and optional_string(dec.date)
+		and optional_string(dec.supersededBy) and optional_string(dec.updatedAt)
+		and optional_boolean(dec.archived)
+end
+
+local function decisions(stdout: string, archived: boolean?): { Decision }?
+	local record = envelope(stdout, "decision-list")
+	if not record or not array(record.decisions) then
+		return nil
+	end
+	local seen = {}
+	local result: { Decision } = {}
+	for _, entry in record.decisions do
+		if not valid_decision_common(entry) or seen[entry.id] then
+			return nil
+		end
+		seen[entry.id] = true
+		entry.archived = if entry.archived ~= nil then entry.archived else (archived == true)
+		table.insert(result, entry)
+	end
+	return result
+end
+
+export type SearchResult = {
+	type: "task" | "document" | "decision",
+	data: any,
+}
+
+export type StatsSnapshot = {
+	summary: {
+		totalTasks: number,
+		openTasks: number,
+		completedTasks: number,
+		boardDoneCount: number,
+		archivedDoneCount: number,
+		completionPercentage: number,
+		draftCount: number,
+		readyCount: number,
+		inProgressCount: number,
+		blockedCount: number,
+		stalledWipCount: number,
+		overdueCount: number,
+		dueSoonCount: number,
+		openBugCount: number,
+		waitingOnHumanCount: number,
+	},
+	waiting: {
+		total: number,
+		openQuestionsCount: number,
+		tasksWithQuestionsCount: number,
+		proposedDecisionsCount: number,
+		draftCount: number,
+		questions: { any },
+		decisions: { any },
+		drafts: { any },
+	},
+	bottlenecks: {
+		unblockers: { total: number, items: { any } },
+		blockedTasks: { total: number, items: { any } },
+		stalledWipTasks: { total: number, items: { any } },
+		overdueTasks: { total: number, items: { any } },
+		dueSoonTasks: { total: number, items: { any } },
+	},
+	distributions: {
+		statusOrder: { string },
+		statusCounts: { [string]: number },
+		priorityOrder: { string },
+		priorityCounts: { [string]: number },
+		noPriorityCount: number,
+		types: { any },
+		assignees: { any },
+		labels: { any },
+	},
+	rigor: {
+		acceptanceCriteria: { checked: number, total: number, percentage: number },
+		definitionOfDone: { checked: number, total: number, percentage: number },
+	},
+}
+
+local function decision_details(stdout: string, id: string): DecisionDetails?
+	local record = envelope(stdout, "decision-view")
+	local dec = record and record.decision
+	if not valid_decision_common(dec) or dec.id ~= id or not optional_string(dec.content) then
+		return nil
+	end
+	return dec
+end
+
+local function search_results(stdout: string): { SearchResult }?
+	local record = envelope(stdout, "search")
+	if not record or not array(record.results) then
+		return nil
+	end
+	local out: { SearchResult } = {}
+	for _, entry in record.results do
+		if type(entry) ~= "table" or type(entry.data) ~= "table" or type(entry.data.id) ~= "string" or type(entry.data.title) ~= "string" then
+			return nil
+		end
+		if entry.type ~= "task" and entry.type ~= "document" and entry.type ~= "decision" then
+			return nil
+		end
+		table.insert(out, { type = entry.type, data = entry.data })
+	end
+	return out
+end
+
+local function num(value: any): number
+	return if type(value) == "number" then value else 0
+end
+
+local function list_field(value: any): { any }
+	return if array(value) then value else {}
+end
+
+local function bucket_field(value: any): { total: number, items: { any } }
+	if type(value) ~= "table" then
+		return { total = 0, items = {} }
+	end
+	return { total = num(value.total), items = list_field(value.items) }
+end
+
+local function pct_field(value: any): { checked: number, total: number, percentage: number }
+	if type(value) ~= "table" then
+		return { checked = 0, total = 0, percentage = 0 }
+	end
+	return { checked = num(value.checked), total = num(value.total), percentage = num(value.percentage) }
+end
+
+local function statistics(stdout: string): StatsSnapshot?
+	local record = envelope(stdout, "statistics")
+	if not record or type(record.summary) ~= "table" then
+		return nil
+	end
+	local s = record.summary
+	local w = if type(record.waiting) == "table" then record.waiting else {}
+	local b = if type(record.bottlenecks) == "table" then record.bottlenecks else {}
+	local d = if type(record.distributions) == "table" then record.distributions else {}
+	local r = if type(record.rigor) == "table" then record.rigor else {}
+	return {
+		summary = {
+			totalTasks = num(s.totalTasks),
+			openTasks = num(s.openTasks),
+			completedTasks = num(s.completedTasks),
+			boardDoneCount = num(s.boardDoneCount),
+			archivedDoneCount = num(s.archivedDoneCount),
+			completionPercentage = num(s.completionPercentage),
+			draftCount = num(s.draftCount),
+			readyCount = num(s.readyCount),
+			inProgressCount = num(s.inProgressCount),
+			blockedCount = num(s.blockedCount),
+			stalledWipCount = num(s.stalledWipCount),
+			overdueCount = num(s.overdueCount),
+			dueSoonCount = num(s.dueSoonCount),
+			openBugCount = num(s.openBugCount),
+			waitingOnHumanCount = num(s.waitingOnHumanCount),
+		},
+		waiting = {
+			total = num(w.total),
+			openQuestionsCount = num(w.openQuestionsCount),
+			tasksWithQuestionsCount = num(w.tasksWithQuestionsCount),
+			proposedDecisionsCount = num(w.proposedDecisionsCount),
+			draftCount = num(w.draftCount),
+			questions = list_field(w.questions),
+			decisions = list_field(w.decisions),
+			drafts = list_field(w.drafts),
+		},
+		bottlenecks = {
+			unblockers = bucket_field(b.unblockers),
+			blockedTasks = bucket_field(b.blockedTasks),
+			stalledWipTasks = bucket_field(b.stalledWipTasks),
+			overdueTasks = bucket_field(b.overdueTasks),
+			dueSoonTasks = bucket_field(b.dueSoonTasks),
+		},
+		distributions = {
+			statusOrder = list_field(d.statusOrder),
+			statusCounts = if type(d.statusCounts) == "table" then d.statusCounts else {},
+			priorityOrder = list_field(d.priorityOrder),
+			priorityCounts = if type(d.priorityCounts) == "table" then d.priorityCounts else {},
+			noPriorityCount = num(d.noPriorityCount),
+			types = list_field(d.types),
+			assignees = list_field(d.assignees),
+			labels = list_field(d.labels),
+		},
+		rigor = {
+			acceptanceCriteria = pct_field(r.acceptanceCriteria),
+			definitionOfDone = pct_field(r.definitionOfDone),
+		},
+	}
+end
+
 return {
 	trim = trim,
 	envelope = envelope,
@@ -303,4 +583,11 @@ return {
 	details = details,
 	milestone_id = milestone_id,
 	milestones = milestones,
+	drafts = drafts,
+	documents = documents,
+	document_details = document_details,
+	decisions = decisions,
+	decision_details = decision_details,
+	search_results = search_results,
+	statistics = statistics,
 }
