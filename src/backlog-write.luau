@@ -90,6 +90,9 @@ export type DemoteOp = {
 	expected_title: string,
 	expected_status: string?,
 }
+export type DoctorFix = {
+	on_output: (boolean, string) -> (),
+}
 export type Request = {
 	key: string,
 	extra_keys: { string }?,
@@ -99,6 +102,7 @@ export type Request = {
 	move: Move?,
 	reorder: Reorder?,
 	archive: Archive?,
+	doctor_fix: DoctorFix?,
 	answer_op: AnswerOp?,
 	promote_answer_op: PromoteAnswerOp?,
 	demote_op: DemoteOp?,
@@ -618,6 +622,23 @@ local function perform(root: string, request: Request, finish: Finish)
 			elseif request.archive then
 				local last_status = scope.statuses[#scope.statuses]
 				archive_task(request.archive, if type(last_status) == "string" then last_status else nil)
+			elseif request.doctor_fix then
+				local df = request.doctor_fix
+				process(root, { executable, "--project", ".", "doctor", "--fix", "--yes" }, function(result)
+					local out = data.trim(result.stdout)
+					local err = data.trim(result.stderr)
+					local combined = if out ~= "" and err ~= "" then out .. "\n" .. err elseif out ~= "" then out else err
+					local ok = not result.timed_out and result.status == 0
+					local text = if result.timed_out then "Health check repair timed out."
+						elseif combined ~= "" then combined
+						else (if ok then "No issues found." else "Health check repair reported issues.")
+					df.on_output(ok, text)
+					finish(if ok then nil else text)
+				end, function(spawn_err)
+					local msg = "Could not start backlog doctor. " .. tostring(spawn_err)
+					df.on_output(false, msg)
+					finish(msg)
+				end)
 			elseif request.answer_op then
 				local op = request.answer_op
 				update_task(op.id, function()

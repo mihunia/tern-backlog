@@ -4,6 +4,7 @@ local data = require("./backlog-data")
 local writes = require("./backlog-write")
 local records = require("./backlog-records")
 local views = require("./backlog-view")
+local markdown = require("./backlog-markdown")
 
 type Task = data.Task
 type Document = data.Document
@@ -592,6 +593,21 @@ local function overview_view(state: any, deps: views.Deps): Node
 		})
 	end
 	local s = stats.summary
+	local days = state.stats_days or ""
+	local window_bar = ui.node("row", { key = "stats-window-bar", role = "backlog-filter-bar", gap = "sm", align = "center", justify = "between", wrap = true }, {
+		ui.node("row", { key = "win", role = "backlog-list-scope", gap = "xs", align = "center" }, {
+			ui.button("All", { key = "sw-all", size = "sm", variant = if days == "" then "default" else "quiet", actions = { click = "stats-days-all" } }),
+			ui.button("90d", { key = "sw-90", size = "sm", variant = if days == "90" then "default" else "quiet", actions = { click = "stats-days-90" } }),
+			ui.button("30d", { key = "sw-30", size = "sm", variant = if days == "30" then "default" else "quiet", actions = { click = "stats-days-30" } }),
+			ui.button("14d", { key = "sw-14", size = "sm", variant = if days == "14" then "default" else "quiet", actions = { click = "stats-days-14" } }),
+		}),
+		ui.node("text", {
+			key = "trend-summary", role = "backlog-form-meta",
+			spans = {
+				ui.span("Created " .. tostring(stats.trends.createdInWindow) .. " · Completed " .. tostring(stats.trends.completedInWindow) .. " · Avg/wk " .. tostring(math.floor(stats.trends.avgCompletedPerWeek * 10 + 0.5) / 10), "muted"),
+			},
+		}),
+	})
 	local body: { Node } = {
 		ui.node("row", { key = "kpis-top", gap = "sm", wrap = true }, {
 			kpi_card("open", "Open", s.openTasks),
@@ -605,11 +621,43 @@ local function overview_view(state: any, deps: views.Deps): Node
 			kpi_card("bugs", "Open bugs", s.openBugCount, if s.openBugCount > 0 then "warning" else nil),
 			kpi_card("overdue", "Overdue", s.overdueCount, if s.overdueCount > 0 then "warning" else nil),
 			kpi_card("due-soon", "Due soon", s.dueSoonCount),
-			kpi_card("drafts", "Drafts", s.draftCount),
+			kpi_card("wip-age", "WIP age (avg)", string.format("%.1fd", stats.timings.activeWipAge.averageDays)),
 			kpi_card("ac", "AC checked", tostring(math.floor(stats.rigor.acceptanceCriteria.percentage + 0.5)) .. "%"),
 			kpi_card("dod", "DoD checked", tostring(math.floor(stats.rigor.definitionOfDone.percentage + 0.5)) .. "%"),
 		}),
 	}
+	if #stats.trends.weeklySeries > 0 then
+		local cols: { Node } = {}
+		local max_val = 1
+		for _, pt in stats.trends.weeklySeries do
+			if pt.created > max_val then max_val = pt.created end
+			if pt.completed > max_val then max_val = pt.completed end
+		end
+		for i, pt in stats.trends.weeklySeries do
+			local c_blocks = if pt.created > 0 then math.max(1, math.floor((pt.created / max_val) * 6 + 0.5)) else 0
+			local d_blocks = if pt.completed > 0 then math.max(1, math.floor((pt.completed / max_val) * 6 + 0.5)) else 0
+			local bar_spans: { any } = {}
+			if c_blocks > 0 then
+				table.insert(bar_spans, ui.span(string.rep("▄", c_blocks), "accent"))
+			end
+			if d_blocks > 0 then
+				if c_blocks > 0 then table.insert(bar_spans, ui.span(" ", "muted")) end
+				table.insert(bar_spans, ui.span(string.rep("▄", d_blocks), "success"))
+			end
+			if #bar_spans == 0 then
+				table.insert(bar_spans, ui.span("·", "muted"))
+			end
+			table.insert(cols, ui.node("col", { key = "wk-" .. tostring(i), role = "backlog-trend-col", gap = "xs", grow = 1, basis = 0, align = "center" }, {
+				ui.node("text", { key = "bar", role = "backlog-trend-bar", spans = bar_spans }),
+				ui.node("text", { key = "vals", role = "backlog-form-meta", spans = { ui.span("+" .. tostring(pt.created), "accent mono"), ui.span(" / ", "muted"), ui.span("✓" .. tostring(pt.completed), "mono") } }),
+				ui.node("text", { key = "lbl", role = "backlog-form-meta", spans = { ui.span(pt.label, "muted mono") } }),
+			}))
+		end
+		table.insert(body, ui.node("col", { key = "weekly-trends", role = "backlog-milestone-group", gap = "xs" }, {
+			ui.node("text", { key = "heading", role = "backlog-form-section-title", spans = { ui.span("Weekly activity (created / completed)", "muted") } }),
+			ui.node("row", { key = "weeks", gap = "sm", align = "center" }, cols),
+		}))
+	end
 	local w = stats.waiting
 	if w.total > 0 then
 		local q_node = stat_link_rows("wait-q", "Open questions (" .. tostring(w.openQuestionsCount) .. ")", w.questions, "open-task", nil)
@@ -645,7 +693,30 @@ local function overview_view(state: any, deps: views.Deps): Node
 			ui.node("row", { key = "chips", gap = "xs", wrap = true }, dist_chips),
 		}))
 	end
+	local extra_chips: { Node } = {}
+	for _, entry in stats.distributions.types do
+		if type(entry) == "table" and type(entry.type) == "string" then
+			table.insert(extra_chips, ui.badge(entry.type .. " " .. tostring(entry.total or 0), "neutral"))
+		end
+	end
+	for _, entry in stats.distributions.assignees do
+		if type(entry) == "table" and type(entry.assignee) == "string" then
+			table.insert(extra_chips, ui.badge(entry.assignee .. " " .. tostring(entry.total or 0), "accent"))
+		end
+	end
+	for _, entry in stats.distributions.labels do
+		if type(entry) == "table" and type(entry.label) == "string" then
+			table.insert(extra_chips, ui.badge("#" .. entry.label .. " " .. tostring(entry.total or 0), "info"))
+		end
+	end
+	if #extra_chips > 0 then
+		table.insert(body, ui.node("col", { key = "dist-extra", role = "backlog-milestone-group", gap = "xs" }, {
+			ui.node("text", { key = "heading", role = "backlog-form-section-title", spans = { ui.span("Types, assignees & labels", "muted") } }),
+			ui.node("row", { key = "chips", gap = "xs", wrap = true }, extra_chips),
+		}))
+	end
 	return ui.node("col", { role = "backlog-board", grow = 1, min = { h = 0 } }, {
+		window_bar,
 		ui.node("scroll", { key = "overview-scroll", role = "backlog-milestones", grow = 1, basis = 0, min = { h = 0 }, gap = "sm" }, body),
 	})
 end
@@ -812,7 +883,7 @@ local function section_detail_view(state: any, deps: views.Deps, detail: Section
 				spans = { ui.span(doc.id .. (if created_str then "  " .. created_str else ""), "mono muted") },
 			}),
 			ui.node("col", { key = "content", role = "backlog-detail-section", gap = "xs" }, {
-				ui.text(if doc.content and data.trim(doc.content) ~= "" then doc.content else ui.span("No content", "muted")),
+				markdown.render(doc.content, "doc-md"),
 			}),
 		}
 		local refs = referenced_by_section(doc.referencedBy, nil, nil)
@@ -873,7 +944,7 @@ local function section_detail_view(state: any, deps: views.Deps, detail: Section
 		for _, sec in sections do
 			table.insert(left_col, ui.node("col", { key = sec.key, role = "backlog-detail-section", gap = "xs" }, {
 				ui.node("text", { key = "heading", role = "backlog-section-heading", spans = { ui.span(sec.title, "strong") } }),
-				ui.text(if sec.text ~= "" then sec.text else ui.span("Not recorded", "muted")),
+				if sec.text ~= "" then markdown.render(sec.text, "dec-" .. sec.key) else ui.text(ui.span("Not recorded", "muted")),
 			}))
 		end
 		local refs = referenced_by_section(dec.referencedBy, dec.lineage, dec.supersededBy)
@@ -1075,9 +1146,100 @@ local function decision_form_view(state: any, deps: views.Deps, form: DecisionFo
 	return ui.node("col", { role = "backlog-task-form", gap = "md" }, rows)
 end
 
+local function settings_view(state: any, deps: views.Deps): Node
+	local editable = deps.can_write(state)
+	local body: { Node } = {}
+
+	-- Health Check (backlog doctor)
+	local doctor_items: { Node } = {
+		ui.node("row", { key = "dh", gap = "sm", align = "center", justify = "between", wrap = true }, {
+			ui.node("text", { key = "t", role = "backlog-form-section-title", spans = { ui.span("Project health (backlog doctor)", "muted") } }),
+			ui.node("row", { key = "actions", gap = "xs", align = "center" }, {
+				ui.button("Run health check", {
+					key = "run-doctor", icon = "refresh", size = "sm", variant = "default",
+					busy = state.doctor_loading == true,
+					actions = { click = "run-doctor" },
+					disabled = state.doctor_loading == true,
+				}),
+				if state.doctor_ok == false and editable then
+					ui.button("Fix duplicate IDs", {
+						key = "prompt-doctor-fix", icon = "check", size = "sm", variant = "primary",
+						actions = { click = "prompt-doctor-fix" },
+						disabled = state.doctor_loading == true,
+					})
+				else nil,
+			}),
+		}),
+	}
+	if state.doctor_fix_confirm then
+		table.insert(doctor_items, ui.node("row", { key = "dfix", role = "backlog-detail-confirm", gap = "sm", align = "center", justify = "between", wrap = true }, {
+			ui.text("Run backlog doctor --fix --yes to repair duplicate IDs?"),
+			ui.node("row", { key = "btns", gap = "xs" }, {
+				ui.button("Confirm fix", { key = "confirm-doctor-fix", size = "sm", variant = "primary", actions = { click = "confirm-doctor-fix" }, disabled = not editable }),
+				ui.button("Cancel", { key = "cancel-doctor-fix", size = "sm", variant = "default", actions = { click = "cancel-doctor-fix" } }),
+			}),
+		}))
+	end
+	if state.doctor_loading then
+		table.insert(doctor_items, ui.text(ui.span("Running doctor…", "muted")))
+	elseif state.doctor_output then
+		table.insert(doctor_items, ui.node("text", {
+			key = "doctor-out",
+			spans = { ui.span(state.doctor_output, if state.doctor_ok then "accent mono" else "warning mono") },
+		}))
+	else
+		table.insert(doctor_items, ui.text(ui.span("Checks for duplicate IDs, self-referential dependencies, and dependency cycles.", "muted")))
+	end
+	table.insert(body, ui.node("col", { key = "doctor-card", role = "backlog-milestone-group", gap = "sm" }, doctor_items))
+
+	-- Multi-repo Workspace projects (if configured)
+	local ws: { data.WorkspaceProject } = state.workspace_projects or {}
+	if #ws > 0 then
+		local ws_rows: { Node } = {
+			ui.node("text", { key = "h", role = "backlog-form-section-title", spans = { ui.span("Workspace projects", "muted") } }),
+		}
+		for _, proj in ws do
+			table.insert(ws_rows, ui.node("row", { key = "ws-" .. proj.key, role = "backlog-table-item", gap = "sm", align = "center", justify = "between" }, {
+				ui.node("row", { key = "left", gap = "sm", align = "center" }, {
+					ui.node("text", { key = "k", spans = { ui.span(proj.key, "mono strong") } }),
+					ui.node("text", { key = "p", spans = { ui.span(proj.path or "", "muted mono") } }),
+				}),
+				ui.badge(tostring(proj.taskCount or 0) .. " tasks", "neutral"),
+			}))
+		end
+		table.insert(body, ui.node("col", { key = "workspace-card", role = "backlog-milestone-group", gap = "xs" }, ws_rows))
+	end
+
+	-- Read-only Config table
+	local cfg: { data.ConfigEntry } = state.config_entries or {}
+	local cfg_rows: { Node } = {
+		ui.node("text", { key = "h", role = "backlog-form-section-title", spans = { ui.span("Project configuration (backlog config list)", "muted") } }),
+	}
+	if state.config_error then
+		table.insert(cfg_rows, ui.text(ui.span(state.config_error, "warning")))
+	elseif state.config_loading and #cfg == 0 then
+		table.insert(cfg_rows, ui.text(ui.span("Loading configuration…", "muted")))
+	elseif #cfg == 0 then
+		table.insert(cfg_rows, ui.text(ui.span("No configuration entries loaded.", "muted")))
+	else
+		for i, entry in cfg do
+			table.insert(cfg_rows, ui.node("row", { key = "cfg-" .. tostring(i), role = "backlog-table-item", gap = "md", align = "center" }, {
+				ui.node("text", { key = "k", role = "backlog-cfg-key", spans = { ui.span(entry.key, "mono muted") } }),
+				ui.node("text", { key = "v", spans = { ui.span(if entry.value ~= "" then entry.value else "(empty)", "mono") }, grow = 1 }),
+			}))
+		end
+	end
+	table.insert(body, ui.node("col", { key = "config-card", role = "backlog-milestone-group", gap = "xs" }, cfg_rows))
+
+	return ui.node("col", { role = "backlog-board", grow = 1, min = { h = 0 } }, {
+		ui.node("scroll", { key = "settings-scroll", role = "backlog-milestones", grow = 1, basis = 0, min = { h = 0 }, gap = "sm" }, body),
+	})
+end
+
 return {
 	overview_view = overview_view,
 	search_view = search_view,
+	settings_view = settings_view,
 	drafts_view = drafts_view,
 	docs_view = docs_view,
 	decisions_view = decisions_view,

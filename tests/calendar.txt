@@ -1,0 +1,47 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init cal-ui --defaults >/dev/null && TODAY=$(date +%Y-%m-%d) && YM=$(date +%Y-%m) && backlog milestone add --due-date=\"${YM}-20\" -- 'Beta Release' >/dev/null && backlog task create --status='To Do' --priority=high --type=feature --due-date=\"${TODAY}\" -- 'Ship calendar view' >/dev/null && backlog task create --status='In Progress' --priority=medium --type=bug --due-date=\"${YM}-20\" -- 'Fix grid gap' >/dev/null && backlog task create --status='To Do' --priority=low --type=chore --due-date=\"${YM}-20\" -- 'Tidy styles' >/dev/null && backlog task create --status='To Do' --priority=medium --type=task --due-date=\"${YM}-20\" -- 'Check narrow pane' >/dev/null && backlog task create --status='To Do' --priority=high --type=feature --due-date=\"${YM}-20\" -- 'Write docs' >/dev/null && backlog task create --status='To Do' --priority=medium --type=bug --due-date='2020-01-05' -- 'Old overdue task' >/dev/null && backlog task create --status='To Do' --priority=low --type=chore -- 'Undated cleanup' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Ship calendar view"
+zoom
+
+# Open Calendar view
+click "[data-id*='view-calendar']"
+plugins expect "Mon"
+plugins expect "overdue"
+plugins expect "Beta Release"
+plugins expect "Ship calendar view"
+plugins expect "+1 more"
+plugins expect "No due date"
+shot calendar
+
+# Expand overflow day and undated strip
+click "[data-id*='more']"
+plugins expect "Show less"
+click "[data-id*='toggle-undated']"
+plugins expect "Undated cleanup"
+
+# Toggle Updated mode
+click "[data-id*='cal-field-updated']"
+plugins expect "updated this month"
+shot calendar-updated
+
+# Back to Due, navigate next/today, open task
+click "[data-id*='cal-field-due']"
+click "[data-id*='cal-next']"
+plugins expect "0 due this month"
+click "[data-id*='cal-today']"
+plugins expect "Ship calendar view"
+# Verify '+' on a day cell pre-fills due date in New task form
+click "[data-id$='-15.dh.add']"
+plugins expect "New task"
+plugins expect "-15"
+key Escape
+plugins expect "Ship calendar view"
+
+# Click a task chip to open detail drawer
+click "[data-id$='ct-task-TASK-1']"
+expect-node "[data-role='backlog-detail-drawer']"
+expect-node "[data-role='backlog-detail-properties']"
+shot calendar-detail

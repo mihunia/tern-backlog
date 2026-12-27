@@ -1,6 +1,6 @@
 # Backlog Board for Tern
 
-Backlog Board opens a native pane for a [Backlog.md](https://github.com/MrLesk/Backlog.md) project—with **Overview**, **Tasks** (`List`, `Board`, `Flow`), **Milestones**, **Drafts**, **Docs**, **Decisions**, and **Global Search**—without running a web server or separate task database. Backlog.md owns persistence, ordering, validation, and project automation.
+Backlog Board opens a native pane for a [Backlog.md](https://github.com/MrLesk/Backlog.md) project—with **Overview**, **Tasks** (`List`, `Board`, `Lanes`, `Flow`, `Calendar`), **Milestones**, **Drafts**, **Docs**, **Decisions**, **Global Search**, and **Settings**—without running a web server or separate task database. Backlog.md owns persistence, ordering, validation, and project automation.
 
 Tested against **Tern 1.0.2** and **Backlog.md 2.0.5–2.0.6**.
 
@@ -8,14 +8,20 @@ Tested against **Tern 1.0.2** and **Backlog.md 2.0.5–2.0.6**.
 
 ## Features
 
-- **Left sidebar navigation:** Compact full-width sidebar beneath the repo header with live counts for **Overview** (waiting-on-you badge), **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, and **Search**.
-- **Overview & Statistics:** Powered by `backlog statistics --json`—KPI cards (`Open`, `Ready`, `In progress`, `Blocked`, `Waiting on you`, `Completion`, `Open bugs`, `Overdue`, `Due soon`, `Drafts`, `AC checked`, `DoD checked`), **Waiting on you** (`Open questions`, `Proposed decisions`, `Drafts`), **Bottlenecks** (`Top unblockers`, `Blocked`, `Overdue`, `Stalled WIP`) with clickable `Open` actions, and status/priority breakdown chips.
-- **List, Board, and Flow views:** Switch between **List** (collapsible status groups plus **Active / Completed / Archived** tabs), **Board** (equal-height, full-pane Kanban columns with status glyphs, count badges, same-column drag/`Shift+↑↓` reordering, and completion readout), and **Flow** (`Milestone` sub-bar with `Ready / In progress / Waiting` counters, `Now → 1 step away` dependency-chain stages, `Independent tasks` grid, and a pinned **Recommended** footer).
+- **Left sidebar navigation:** Compact full-width sidebar beneath the repo header with live counts for **Overview** (waiting-on-you badge), **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, **Search**, and **Settings**.
+- **Overview & Trends:** Powered by `backlog statistics --json`—`All / 90d / 30d / 14d` window selector, KPI cards (including `WIP age (avg)`), weekly activity bars (created vs. completed), **Waiting on you** (`Open questions`, `Proposed decisions`, `Drafts`), **Bottlenecks** (`Top unblockers`, `Blocked`, `Overdue`, `Stalled WIP`) with clickable `Open` actions, and status/priority/type/assignee/label breakdown chips.
+- **List, Board, Lanes, Flow, and Calendar views:**
+  - **List:** Collapsible status groups plus **Active / Completed / Archived** tabs.
+  - **Board & Milestone Lanes:** Equal-height Kanban columns with status glyphs, count badges, same-column drag/`Shift+↑↓` reordering, confirmed **Archive all Done** button on completion columns, a **Tasks** header progress bar (`%` and `done of total`), and a **Lanes** toggle grouping full task cards into milestone swimlanes.
+  - **Flow:** `Milestone` sub-bar with `Ready / In progress / Waiting` counters, `Now → 1 step away` dependency-chain stages, `Independent tasks` grid, and a pinned **Recommended** footer.
+  - **Calendar:** 7-column `Mon–Sun` month grid with equal-height week rows, `‹ Month YYYY ›  Today` navigation, **`Due | Updated`** toggle, overdue count and highlighting, priority left bars, muted completed chips, clickable `◆` milestone markers (respecting the Milestone filter), `+N more` / `Show less` overflow, hover `+` quick-create pre-filled with `dueDate`, and a collapsible **No due date** strip.
 - **Milestones view:** Group tasks by milestone (plus **No milestone**), track progress and due dates, expand/collapse groups, show archived milestones, and create, rename, archive, remove (`Clear`, `Keep`, or `Reassign`), restore, or permanently delete milestones.
 - **Drafts, Docs & Decisions:** Full active/archived browsing, search, create, and lifecycle actions (**Draft** create/promote/archive/restore/delete; **Doc** table list, two-column detail view with `Properties` card, create/edit/archive/restore/delete; **Decision** table list with status glyphs and `All / Proposed / Accepted / Rejected / Superseded` filters, two-column detail view with `ON THIS PAGE` and `Properties` card, create/edit/accept/reject/archive/restore/delete).
-- **Global Search:** Cross-entity search powered by `backlog search --json` across **Tasks**, **Docs**, and **Decisions** with type filter pills.
-- **Interactive Q&A & Cross-links:** Answer open task questions inline (`task answer`), promote answered questions straight to proposed decisions (`task promote-answer`), demote tasks back to drafts (`task demote`), and jump across clickable `referencedBy`, `lineage`, `supersededBy`, documentation, and decision links.
-- **Scannable cards & native icons:** Tern built-in icons across toolbars, views, and actions; signal-bar priority icons; squared `type` tags; rounded `#label` pills; resolved milestone names; footer date/progress with compact `⊘` blocked icon and assignees.
+- **Markdown rendering:** Native renderer for task descriptions, doc content, and decision sections (headings levels 1–6, fenced code blocks, blockquotes, bullet and ordered lists, inline `` `code` ``, `**bold**`, and `[label](url)` links).
+- **Global Search (`⌘K` / `Ctrl+K`):** Cross-entity search powered by `backlog search --json` across **Tasks**, **Docs**, and **Decisions** with type filter pills.
+- **Settings & Health Check:** Read-only project configuration (`backlog config list`), workspace project list (`backlog workspace list --json`), and `backlog doctor` with confirmed, write-queued `--fix --yes` repair for duplicate IDs.
+- **Interactive Q&A & Cross-links:** Always-visible inline answer boxes for open questions (`Q1 · open` amber border), inline `Ask a question` composer, promote answered questions straight to proposed decisions (`task promote-answer`), demote tasks back to drafts (`task demote`), and jump across clickable `referencedBy`, `lineage`, `supersededBy`, documentation, and decision links.
+- **Scannable cards & native icons:** Tern built-in icons across toolbars, views, and actions; signal-bar priority icons; compact amber `message`-icon feedback badge and `○ X/Y` acceptance criteria progress in the card meta row; squared `type` tags; rounded `#label` pills; resolved milestone names; footer date with exact-count `⊘ <count>` blocker badge and assignees.
 - **Detail view & side drawer:** Side drawer on wide panes in **Tasks**; full-pane detail views on medium splits, narrow tabbed splits, and when jumping from **Overview** or **Search**.
 - **Full create & edit forms:** Sticky header (`Save changes`, `More fields`, `Cancel`), grouped extra fields, draft creation, add/remove list rows, inline validation errors pinned at the top, and keyboard shortcuts (`⌘↵` / `Ctrl+Enter` to save, `Escape` to cancel).
 - **Safe sync & writes:** 10-second background polling (skips unchanged renders and refreshes active List/section scopes), serialized per-checkout write queue, linked-worktree and symlink checks, precondition checks before mutating tasks, milestones, drafts, docs, or decisions, 3-way conflict merging with normalized fields, assignment takeover confirmation, and partial-save recovery for multi-command Definition of Done edits.
@@ -26,17 +32,21 @@ Tested against **Tern 1.0.2** and **Backlog.md 2.0.5–2.0.6**.
 | --- | --- |
 | ![Overview view](assets/overview.png) | ![Global Search view](assets/search.png) |
 
-| List | Flow |
+| List | Milestone Lanes |
 | --- | --- |
-| ![List view](assets/list.png) | ![Flow view](assets/flow.png) |
+| ![List view](assets/list.png) | ![Milestone Lanes view](assets/lanes.png) |
+
+| Flow | Calendar |
+| --- | --- |
+| ![Flow view](assets/flow.png) | ![Calendar view](assets/calendar.png) |
 
 | Milestones | Docs |
 | --- | --- |
 | ![Milestones view](assets/milestones.png) | ![Docs view](assets/docs.png) |
 
-| Decisions | Decision Detail |
+| Decisions | Settings & Health |
 | --- | --- |
-| ![Decisions view](assets/decisions.png) | ![Decision detail view](assets/decision-detail.png) |
+| ![Decisions view](assets/decisions.png) | ![Settings & Health view](assets/settings.png) |
 
 ## Installation
 
@@ -63,20 +73,21 @@ Focus a terminal in an initialized Backlog.md checkout and choose **Open Backlog
 
 | Action | Control |
 | --- | --- |
-| Switch section | Click **Overview**, **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, or **Search** in the left sidebar |
-| Navigate columns and cards | Arrow keys (Board view) |
+| Switch section | Click **Overview**, **Tasks**, **Milestones**, **Drafts**, **Docs**, **Decisions**, **Search**, or **Settings** in the left sidebar |
+| Quick Global Search | Press `⌘K` / `Ctrl+K` from any non-form view |
+| Navigate columns and cards | Arrow keys (Board view; disabled in **Lanes** mode) |
 | Inspect an item | Click its card/row or press `Enter` |
-| Create an item | **New task / milestone / draft / doc / decision** or `N` (when in a creatable section); **+** or **Add card** for a lane status |
+| Create an item | **New task / milestone / draft / doc / decision** or `N` (when in a creatable section); **+** or **Add card** for a Board column; hover **+** on a calendar day to pre-fill `dueDate` |
 | Edit task / doc / decision | Open an active record and click **Edit** or press `E` |
-| Answer or promote a question | Open a task with an open question, click **Answer** inline, then **Promote to decision** |
-| Demote, archive, or delete | Open an active task/doc/decision and use **Demote**, **Archive**, or **Delete** (all ask for confirmation) |
-| Search and filter | Press `/` to focus search (local in active section, or cross-entity in **Search**) |
+| Ask, answer, or promote a question | Use the inline **Ask a question** row or **Answer** box in **Questions & answers**, then **Promote to decision** |
+| Demote, archive, or delete | Open an active task/doc/decision and use **Demote**, **Archive**, or **Delete** (all ask for confirmation); use the box icon on a completion column header for **Archive all Done** |
+| Search and filter | Press `/` to focus search in **Tasks** or **Search** |
 | Save / cancel form | `⌘↵` / `Ctrl+Enter` to save, `Escape` to cancel |
 | Change status | Drag to another column, press `M` for the destination picker (Board view), or change Status in the edit form |
 | Reorder within a column | Drag a card to another position in the same column, or press `Shift+↑` / `Shift+↓` (Board view) |
-| Switch task view | Click **List**, **Board**, or **Flow** in the filter bar (in **List**, toggle **Active**, **Completed**, or **Archived**) |
+| Switch task view | Click **List**, **Board**, **Flow**, or **Calendar** in the filter bar (**Lanes** toggle inside **Board**; **Active / Completed / Archived** inside **List**; **Due / Updated** inside **Calendar**) |
 | Refresh | **Refresh** or `R` (plus automatic 10-second polling) |
-| Close details or picker | `Escape` |
+| Close details, picker, or confirm | `Escape` (closes details/pickers or dismisses inline confirm banners) |
 
 ### Forms & editing notes
 
@@ -84,7 +95,7 @@ Focus a terminal in an initialized Backlog.md checkout and choose **Open Backlog
 - **References, documentation, decisions, and modified files** use add/remove item rows (any pending text in the entry input is committed on save).
 - **Acceptance criteria and Definition of Done** use `- [ ]` and `- [x]` lines. New tasks inherit project Definition of Done defaults when that field is blank; entering items replaces those defaults.
 - **Clearing fields:** Empty list fields clear existing entries on edit. Priority cannot be cleared because Backlog.md provides no clear flag.
-- **Questions and comments:** Available under **More fields** when editing a task. Open questions can be answered inline on the task detail view and promoted to proposed decisions.
+- **Questions and comments:** Ask questions and answer open ones directly inline under **Questions & answers** on the task detail view (and promote answers to proposed decisions). Both questions and comments are also available under **More fields** when editing a task.
 - **Concurrent edits:** Non-overlapping changes (including parallel list additions) merge automatically. Conflicts prompt you to choose **Keep mine** or **Use saved**. Assignment takeovers reported by Backlog.md require clicking **Confirm assignment change**.
 - **Partial or uncertain writes:** Timeouts or abnormal exits pause resubmission until you review the refreshed task or matching drafts/tasks. If a multi-command Definition of Done edit commits its main changes but fails to apply check states, the committed comment draft is cleared and retrying sends only the remaining check-state flags.
 
@@ -121,8 +132,10 @@ tern plugin test /absolute/path/to/tern-backlog --out /tmp/tern-backlog-out
   - `tests/list-flow.txt` — List view (`Active / Completed / Archived`), Flow dependency chains (`Now → 1 step away → 2 steps away`), `Independent tasks`, and `Recommended` footer click.
   - `tests/sections.txt` — Drafts (create/promote), Docs (table list/detail/edit), and Decisions (table list/two-column detail/accept/status filter).
   - `tests/overview-search.txt` — Overview KPIs and waiting-on-you links, Global Search, Decision detail archive action, inline question answer, and promote-to-decision.
+  - `tests/v03-features.txt` — Milestone Lanes, `Archive all Done`, Overview trends & window pills, Markdown rendering in Docs, and Settings/`doctor`.
+  - `tests/calendar.txt` — Calendar month grid, `Due / Updated` toggle, overdue count, `+N more` expand, undated strip, `+` due-date preset, and task drawer.
 - **`tests/cli-contract.sh`** — verifies the Backlog.md 2.0.5–2.0.6 CLI contract in a temporary Git repo (normalization, subtask IDs, AC/DoD round-trips, assignment takeover, archive/delete, milestones including reassign, draft/doc/decision lifecycles, `answer`, `promote-answer`, `demote`, `search`, and linked worktrees).
-- **`tests/conflict-logic.luau`** — Luau unit tests covering merge/normalization, `statuses_array`, UTF-16 cursor navigation, `takeover_revision`, partial-save recovery, `check_archive`, `check_milestone_op`, `check_record_op`, `plan_reorder`, milestone helpers/validation, Flow graph logic, Draft/Doc/Decision parsers/filters/forms, `search_results`, and `statistics`.
+- **`tests/conflict-logic.luau`** — Luau unit tests covering merge/normalization, `statuses_array`, UTF-16 cursor navigation, `takeover_revision`, partial-save recovery, `check_archive`, `check_milestone_op`, `check_record_op`, `plan_reorder`, milestone helpers/validation, Flow graph logic, Draft/Doc/Decision parsers/filters/forms, `search_results`, `statistics` (including trends/timings), `parse_config`, `workspace_projects`, Markdown parsing, and Calendar date/grid logic.
 
 ## License
 

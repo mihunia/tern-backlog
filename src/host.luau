@@ -10,6 +10,7 @@ local session = require("./backlog-session")
 local milestones = require("./backlog-milestone")
 local records = require("./backlog-records")
 local sections_view = require("./backlog-sections-view")
+local calendar = require("./backlog-calendar")
 type Task = data.Task
 type Details = data.Details
 type Milestone = data.Milestone
@@ -39,8 +40,20 @@ type State = {
 	locations: { [string]: Location },
 	all_statuses: { string },
 	all_tasks: { Task },
-	mode: "overview" | "search" | "tasks" | "milestones" | "drafts" | "docs" | "decisions",
+	mode: "overview" | "search" | "tasks" | "milestones" | "drafts" | "docs" | "decisions" | "settings",
 	stats: data.StatsSnapshot?,
+	stats_days: string,
+	board_lanes: boolean,
+	archive_done_confirm: { status: string, filtered: boolean, tasks: { { id: string, title: string } } }?,
+	config_entries: { data.ConfigEntry }?,
+	config_loading: boolean,
+	config_error: string?,
+	settings_revision: number,
+	doctor_output: string?,
+	doctor_ok: boolean?,
+	doctor_loading: boolean,
+	doctor_fix_confirm: boolean,
+	workspace_projects: { data.WorkspaceProject }?,
 	global_search_draft: input.Draft,
 	global_search_focused: boolean,
 	global_search_type: string,
@@ -64,7 +77,12 @@ type State = {
 	doc_form: DocForm?,
 	decision_form: DecisionForm?,
 	decision_status_filter: string,
-	tasks_view: "list" | "board" | "flow",
+	tasks_view: "list" | "board" | "flow" | "calendar",
+	calendar_year: number,
+	calendar_month: number,
+	calendar_field: calendar.DateField,
+	calendar_expanded_days: { [string]: boolean },
+	calendar_undated_open: boolean,
 	list_scope: "active" | "completed" | "archived",
 	completed_tasks: { Task }?,
 	archived_tasks: { Task }?,
@@ -312,6 +330,7 @@ end
 local open_details: (State, BlockCx, string) -> ()
 local load_scope_tasks: (State, BlockCx, "completed" | "archived", boolean?) -> ()
 local load_section: (State, BlockCx, "drafts" | "docs" | "decisions", "active" | "archived", boolean?) -> ()
+local load_settings: (State, BlockCx) -> ()
 local merge_task_refresh = forms.merge_refresh
 local schedule_poll: (State, BlockCx) -> ()
 
@@ -475,7 +494,12 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 		end
 		state.directory = directory_path
 
-		run(state, cx, directory_path, { executable, "--project", ".", "statistics", "--json" }, "Discover Backlog.md project", CLI_SETUP, function(stats)
+		local stats_args = { executable, "--project", ".", "statistics" }
+		if state.stats_days and state.stats_days ~= "" then
+			table.insert(stats_args, "--days=" .. state.stats_days)
+		end
+		table.insert(stats_args, "--json")
+		run(state, cx, directory_path, stats_args, "Discover Backlog.md project", CLI_SETUP, function(stats)
 			local project = data.envelope(stats, "statistics")
 			local scope = project and project.scope
 			if type(scope) ~= "table" or scope.kind ~= "project" or scope.id ~= "."
@@ -702,6 +726,9 @@ local function refresh(state: State, cx: BlockCx, force: boolean?, background: b
 	local busy = state.loading or state.refreshing or (background == true and state.polling)
 	if (force or not busy) and directory and executable then
 		local had_error = state.error ~= nil
+		if state.mode == "settings" and state.root then
+			load_settings(state, cx)
+		end
 		if state.updated == nil then
 			state.loading = true
 		elseif background then
@@ -847,7 +874,7 @@ local function list_field_id(key: string): string
 	return "main.task-form-fields.additional-fields.list-" .. key .. ".entry-row.entry"
 end
 
-local function start_create(state: State, cx: BlockCx, status: string?, preset_milestone: string?)
+local function start_create(state: State, cx: BlockCx, status: string?, preset_milestone: string?, preset_due_date: string?)
 	if not can_write(state) then
 		return
 	end
@@ -856,6 +883,9 @@ local function start_create(state: State, cx: BlockCx, status: string?, preset_m
 	local form = new_form("create", status, nil, status_options(state, true, status))
 	if preset_milestone and preset_milestone ~= "" then
 		replace_form_value(form, "milestone", preset_milestone)
+	end
+	if preset_due_date and preset_due_date ~= "" then
+		replace_form_value(form, "dueDate", preset_due_date)
 	end
 	state.form = form
 	cx:render()
@@ -1173,6 +1203,28 @@ local function submit_move(state: State, id: string, destination: string)
 	render_checkout(root)
 end
 
+local function notify_task_removed(root: string, id: string, message: string?, partial_save: boolean?)
+	for live in boards[root] or {} do
+		if live.detail and live.detail.task.id == id then
+			live.detail = nil
+		end
+		if live.detail_refresh_id == id then
+			live.detail_refresh_id = nil
+		end
+		if live.form and live.form.mode == "edit" and live.form.id == id then
+			live.form.removed = true
+			live.form.phase = "editing"
+			live.form.detail_refresh_error = nil
+			live.form.error = if partial_save and message
+				then message .. " Copy any unsaved edits before closing."
+				else "This task was archived or removed from the board. Copy any unsaved edits before closing."
+		end
+		if message then
+			live.move_error = { id = id, message = message, sticky = partial_save == true }
+		end
+	end
+end
+
 local function submit_archive(state: State, id: string, should_delete: boolean, expected_status: string?, confirm_completed: boolean?)
 	local root, executable, location = state.root, state.executable, state.locations[id]
 	if not root or not executable or not can_write(state) or writes.pending(root, id) then
@@ -1201,25 +1253,7 @@ local function submit_archive(state: State, id: string, should_delete: boolean, 
 		},
 		finish = function(message, _, _, partial_save)
 			if not message or partial_save then
-				for live in boards[root] or {} do
-					if live.detail and live.detail.task.id == id then
-						live.detail = nil
-					end
-					if live.detail_refresh_id == id then
-						live.detail_refresh_id = nil
-					end
-					if live.form and live.form.mode == "edit" and live.form.id == id then
-						live.form.removed = true
-						live.form.phase = "editing"
-						live.form.detail_refresh_error = nil
-						live.form.error = if partial_save and message
-							then message .. " Copy any unsaved edits before closing."
-							else "This task was archived or removed from the board. Copy any unsaved edits before closing."
-					end
-					if message then
-						live.move_error = { id = id, message = message, sticky = partial_save == true }
-					end
-				end
+				notify_task_removed(root, id, message, partial_save)
 			elseif message then
 				for live in boards[root] or {} do
 					if live.detail and live.detail.task.id == id then
@@ -1729,18 +1763,21 @@ local function run_global_search(state: State, cx: BlockCx)
 	end
 end
 
-local function submit_answer(state: State, cx: BlockCx)
+local function submit_answer(state: State, cx: BlockCx, q_num_override: number?)
 	local detail, root, executable = state.detail, state.root, state.executable
-	if not detail or not detail.answer_index or not detail.answer_draft or detail.answer_saving or not root or not executable or not can_write(state) then
+	local q_num = q_num_override or (detail and detail.answer_index)
+	if not detail or not q_num or q_num < 1 or detail.answer_saving or not root or not executable or not can_write(state) then
 		return
 	end
-	local answer = data.trim(detail.answer_draft.text)
+	local draft = (detail.answer_drafts and detail.answer_drafts[q_num]) or (if detail.answer_index == q_num then detail.answer_draft else nil)
+	local answer = if draft then data.trim(draft.text) else ""
 	if answer == "" then
+		detail.answer_index = q_num
 		detail.answer_error = "Enter an answer."
 		return
 	end
-	local q_num = detail.answer_index
 	local id = detail.task.id
+	detail.answer_index = q_num
 	detail.answer_saving = true
 	detail.answer_error = nil
 	local accepted = writes.enqueue(root, {
@@ -1751,6 +1788,9 @@ local function submit_answer(state: State, cx: BlockCx)
 			if is_live(state) and state.detail == detail then
 				detail.answer_saving = false
 				if not message then
+					if detail.answer_drafts then
+						detail.answer_drafts[q_num] = nil
+					end
 					detail.answer_index = nil
 					detail.answer_draft = nil
 					detail.answer_error = nil
@@ -1767,6 +1807,48 @@ local function submit_answer(state: State, cx: BlockCx)
 	if not accepted then
 		detail.answer_saving = false
 		detail.answer_error = "That task already has a pending change."
+	end
+end
+
+local function submit_ask(state: State, cx: BlockCx)
+	local detail, root, executable = state.detail, state.root, state.executable
+	if not detail or detail.ask_saving or not root or not executable or not can_write(state) then
+		return
+	end
+	local question = if detail.ask_draft then data.trim(detail.ask_draft.text) else ""
+	if question == "" then
+		detail.ask_error = "Enter a question."
+		return
+	end
+	local id = detail.task.id
+	detail.ask_saving = true
+	detail.ask_error = nil
+	local accepted = writes.enqueue(root, {
+		key = id,
+		executable = executable,
+		edit = { id = id, question = question },
+		finish = function(message)
+			if is_live(state) and state.detail == detail then
+				detail.ask_saving = false
+				if not message then
+					detail.ask_draft = nil
+					detail.ask_error = nil
+					if detail.answer_index == -1 then
+						detail.answer_index = nil
+					end
+					cx:frame({ { "focus", tern.json.null } })
+					open_details(state, cx, id)
+				else
+					detail.ask_error = message
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		detail.ask_saving = false
+		detail.ask_error = "That task already has a pending change."
 	end
 end
 
@@ -1832,8 +1914,155 @@ local function submit_demote(state: State, cx: BlockCx)
 	end
 end
 
+load_settings = function(state: State, cx: BlockCx)
+	local root, executable = state.root, state.executable
+	if not root or not executable then return end
+	state.settings_revision += 1
+	local rev = state.settings_revision
+	state.config_loading = true
+	state.config_error = nil
+	cx:render()
+	local ok = pcall(tern.process.run, { executable, "--project", ".", "config", "list" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) or state.settings_revision ~= rev then return end
+		state.config_loading = false
+		if not result.timed_out and result.status == 0 then
+			state.config_entries = data.parse_config(result.stdout)
+			state.config_error = nil
+		else
+			state.config_error = if result.timed_out then "Loading config timed out." else "Could not load project configuration."
+		end
+		cx:render()
+	end)
+	if not ok and state.settings_revision == rev then
+		state.config_loading = false
+		state.config_error = "Could not start backlog config list."
+		cx:render()
+	end
+	pcall(tern.process.run, { executable, "--project", ".", "workspace", "list", "--json" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) or state.settings_revision ~= rev then return end
+		if not result.timed_out and result.status == 0 then
+			local projects = data.workspace_projects(result.stdout)
+			if projects then state.workspace_projects = projects end
+		end
+		cx:render()
+	end)
+end
+
+local function run_doctor(state: State, cx: BlockCx, fix: boolean)
+	local root, executable = state.root, state.executable
+	if not root or not executable or state.doctor_loading then return end
+	if fix and not can_write(state) then return end
+	state.doctor_loading = true
+	state.doctor_fix_confirm = false
+	cx:render()
+	if fix then
+		state.doctor_output = nil
+		state.doctor_ok = nil
+		local accepted = writes.enqueue(root, {
+			key = "doctor:fix",
+			executable = executable,
+			doctor_fix = {
+				on_output = function(ok, text)
+					if not is_live(state) then return end
+					state.doctor_ok = ok
+					state.doctor_output = text
+				end,
+			},
+			finish = function(message)
+				if is_live(state) then
+					state.doctor_loading = false
+					if message and not state.doctor_output then
+						state.doctor_ok = false
+						state.doctor_output = message
+					end
+					cx:render()
+				end
+				reconcile(root)
+			end,
+		})
+		if not accepted then
+			state.doctor_loading = false
+			state.doctor_ok = false
+			state.doctor_output = "A health repair is already queued."
+			cx:render()
+		end
+		return
+	end
+	local ok = pcall(tern.process.run, { executable, "--project", ".", "doctor" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) then return end
+		state.doctor_loading = false
+		local out = data.trim(result.stdout)
+		local err = data.trim(result.stderr)
+		local combined = if out ~= "" and err ~= "" then out .. "\n" .. err elseif out ~= "" then out else err
+		state.doctor_ok = not result.timed_out and result.status == 0
+		state.doctor_output = if result.timed_out then "Health check timed out."
+			elseif combined ~= "" then combined
+			else (if state.doctor_ok then "No issues found." else "Health check reported issues.")
+		cx:render()
+	end)
+	if not ok then
+		state.doctor_loading = false
+		state.doctor_ok = false
+		state.doctor_output = "Could not start backlog doctor."
+		cx:render()
+	end
+end
+
+local function submit_archive_all_done(state: State, cx: BlockCx)
+	local root, executable, confirm = state.root, state.executable, state.archive_done_confirm
+	state.archive_done_confirm = nil
+	if not root or not executable or not confirm or not can_write(state) or #confirm.tasks == 0 then
+		return
+	end
+	local remaining = 0
+	local errors: { string } = {}
+	local function report_errors()
+		if #errors > 0 and is_live(state) then
+			local summary = if #errors == 1 then errors[1] else tostring(#errors) .. " issue(s): " .. table.concat(errors, "; ")
+			state.move_error = { id = "archive-done", message = summary, sticky = true }
+		end
+	end
+	for _, entry in confirm.tasks do
+		local accepted = writes.enqueue(root, {
+			key = entry.id,
+			executable = executable,
+			archive = { id = entry.id, title = entry.title, delete = false, expected_status = confirm.status },
+			finish = function(message, _, _, partial_save)
+				remaining -= 1
+				if not message or partial_save then
+					notify_task_removed(root, entry.id, message, partial_save)
+				elseif message then
+					table.insert(errors, entry.id .. ": " .. message)
+				end
+				if remaining <= 0 then
+					report_errors()
+					render_checkout(root)
+					reconcile(root)
+				end
+			end,
+		})
+		if accepted then
+			remaining += 1
+		else
+			table.insert(errors, entry.id .. ": already has a pending change")
+		end
+	end
+	if remaining > 0 then
+		render_checkout(root)
+	elseif #errors > 0 then
+		report_errors()
+		render_checkout(root)
+	end
+end
+
+local function clear_transient_confirms(state: State)
+	state.archive_done_confirm = nil
+	state.doctor_fix_confirm = false
+end
+
 local function switch_section_mode(state: State, cx: BlockCx, target: "drafts" | "docs" | "decisions")
 	cancel_scope_load(state)
+	clear_transient_confirms(state)
 	state.mode = target
 	state.detail = nil
 	state.section_detail = nil
@@ -1905,12 +2134,24 @@ local board: BlockDef<State> = {
 			all_statuses = {},
 			all_tasks = {},
 			mode = "tasks",
+			stats_days = "",
+			board_lanes = false,
+			archive_done_confirm = nil,
+			config_loading = false,
+			settings_revision = 0,
+			doctor_loading = false,
+			doctor_fix_confirm = false,
 			global_search_draft = { text = "", cursor = 0 },
 			global_search_focused = false,
 			global_search_type = "",
 			global_search_loading = false,
 			global_search_revision = 0,
 			tasks_view = "board",
+			calendar_year = (os.date("*t") :: any).year,
+			calendar_month = (os.date("*t") :: any).month,
+			calendar_field = "due",
+			calendar_expanded_days = {},
+			calendar_undated_open = false,
 			list_scope = "active",
 			scope_loading = false,
 			scope_revision = 0,
@@ -1985,6 +2226,7 @@ local board: BlockDef<State> = {
 		local main = if detail and not drawer then views.details_view(state, view_deps, detail, false)
 			elseif state.mode == "overview" then views.with_sidebar(state, view_deps, sections_view.overview_view(state, view_deps))
 			elseif state.mode == "search" then views.with_sidebar(state, view_deps, sections_view.search_view(state, view_deps))
+			elseif state.mode == "settings" then views.with_sidebar(state, view_deps, sections_view.settings_view(state, view_deps))
 			elseif state.mode == "milestones" then views.with_sidebar(state, view_deps, views.milestones_view(state, view_deps, detail))
 			elseif state.mode == "drafts" then views.with_sidebar(state, view_deps, sections_view.drafts_view(state, view_deps))
 			elseif state.mode == "docs" then views.with_sidebar(state, view_deps, sections_view.docs_view(state, view_deps))
@@ -2119,21 +2361,54 @@ local board: BlockDef<State> = {
 			end
 			return true
 		end
+		if key.name == "k" and (key.meta or key.ctrl) and not state.form and not state.milestone_form and not state.draft_form and not state.doc_form and not state.decision_form then
+			cancel_scope_load(state)
+			clear_transient_confirms(state)
+			state.section_revision += 1
+			state.section_loading = false
+			state.mode = "search"
+			state.detail = nil
+			state.section_detail = nil
+			state.record_confirm = nil
+			state.section_error = nil
+			state.picker = nil
+			state.search_focused = false
+			state.global_search_focused = true
+			cx:render()
+			cx:frame({ { "focus", "main.workspace.body.global-search-bar.right.search-wrap.global-search" } })
+			return true
+		end
 		if key.ctrl or key.alt or key.meta then
 			return false
 		end
-		if state.detail and state.detail.answer_index and state.detail.answer_draft and not state.picker then
+		if state.detail and state.detail.ask_draft and state.detail.answer_index == -1 and not state.picker then
+			local detail = state.detail
+			if detail.ask_saving then return false end
+			if key.name == "escape" then
+				detail.answer_index = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" then
+				submit_ask(state, cx)
+			else
+				return input.key(detail.ask_draft :: input.Draft, key, false)
+			end
+			return true
+		end
+		if state.detail and state.detail.answer_index and state.detail.answer_index > 0 and not state.picker then
 			local detail = state.detail
 			if detail.answer_saving then return false end
+			local q_num = detail.answer_index
+			local draft = (detail.answer_drafts and detail.answer_drafts[q_num]) or detail.answer_draft
+			if not draft then return false end
 			if key.name == "escape" then
 				detail.answer_index = nil
 				detail.answer_draft = nil
 				detail.answer_error = nil
 				cx:frame({ { "focus", tern.json.null } })
 			elseif key.name == "enter" then
-				submit_answer(state, cx)
+				submit_answer(state, cx, q_num)
 			else
-				return input.key(detail.answer_draft :: input.Draft, key, false)
+				return input.key(draft, key, false)
 			end
 			return true
 		end
@@ -2217,8 +2492,8 @@ local board: BlockDef<State> = {
 					cx:render()
 					cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
 				end
-			elseif state.mode == "overview" or state.mode == "search" then
-				-- No create shortcut in Overview or Search.
+			elseif state.mode == "overview" or state.mode == "search" or state.mode == "settings" then
+				-- No create shortcut in Overview, Search, or Settings.
 			else
 				start_create(state, cx)
 			end
@@ -2245,8 +2520,14 @@ local board: BlockDef<State> = {
 				cx:frame({ { "focus", "main.decision-form-fields.field-title.title" } })
 				return true
 			end
-		elseif key.name == "m" and state.mode == "tasks" and state.tasks_view == "board" then
+		elseif key.name == "m" and state.mode == "tasks" and state.tasks_view == "board" and not state.board_lanes then
 			start_move(state)
+			return true
+		elseif key.name == "escape" and state.archive_done_confirm then
+			state.archive_done_confirm = nil
+			return true
+		elseif key.name == "escape" and state.doctor_fix_confirm then
+			state.doctor_fix_confirm = false
 			return true
 		elseif key.name == "escape" and state.milestone_confirm then
 			state.milestone_confirm = nil
@@ -2276,7 +2557,7 @@ local board: BlockDef<State> = {
 		if key.name == "r" then
 			refresh(state, cx)
 			return true
-		elseif state.mode ~= "tasks" or state.tasks_view ~= "board" or not column then
+		elseif state.mode ~= "tasks" or state.tasks_view ~= "board" or state.board_lanes or not column then
 			return false
 		elseif key.name == "left" or key.name == "right" then
 			local offset = if key.name == "left" then -1 else 1
@@ -2540,6 +2821,36 @@ local board: BlockDef<State> = {
 			state.global_search_focused = true
 			cx:frame({ { "focus", ev.id } })
 			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.answer%-input%-(%d+)$") and state.detail and not state.detail.answer_saving then
+			local q_num = tonumber(string.match(ev.id, "%.answer%-input%-(%d+)$"))
+			if q_num then
+				if not state.detail.answer_drafts then state.detail.answer_drafts = {} end
+				if not state.detail.answer_drafts[q_num] then state.detail.answer_drafts[q_num] = { text = "", cursor = 0 } end
+				state.detail.answer_index = q_num
+				input.edit(state.detail.answer_drafts[q_num], ev, false)
+				state.detail.answer_error = nil
+			end
+			return
+		elseif ev.ev == "focus" and type(ev.id) == "string" and string.match(ev.id, "%.answer%-input%-(%d+)$") and state.detail then
+			local q_num = tonumber(string.match(ev.id, "%.answer%-input%-(%d+)$"))
+			if q_num then
+				if not state.detail.answer_drafts then state.detail.answer_drafts = {} end
+				if not state.detail.answer_drafts[q_num] then state.detail.answer_drafts[q_num] = { text = "", cursor = 0 } end
+				state.detail.answer_index = q_num
+				cx:frame({ { "focus", ev.id } })
+			end
+			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.ask%-input$") and state.detail and not state.detail.ask_saving then
+			if not state.detail.ask_draft then state.detail.ask_draft = { text = "", cursor = 0 } end
+			state.detail.answer_index = -1
+			input.edit(state.detail.ask_draft, ev, false)
+			state.detail.ask_error = nil
+			return
+		elseif ev.ev == "focus" and type(ev.id) == "string" and string.match(ev.id, "%.ask%-input$") and state.detail then
+			if not state.detail.ask_draft then state.detail.ask_draft = { text = "", cursor = 0 } end
+			state.detail.answer_index = -1
+			cx:frame({ { "focus", ev.id } })
+			return
 		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.answer%-input$") and state.detail and state.detail.answer_draft and not state.detail.answer_saving then
 			input.edit(state.detail.answer_draft, ev, false)
 			state.detail.answer_error = nil
@@ -2645,7 +2956,9 @@ local board: BlockDef<State> = {
 				state.detail.answer_error = nil
 				cx:frame({ { "focus", tern.json.null } })
 			elseif ev.act == "submit-answer" then
-				submit_answer(state, cx)
+				submit_answer(state, cx, tonumber(ev.value))
+			elseif ev.act == "submit-ask" then
+				submit_ask(state, cx)
 			elseif ev.act == "promote-answer" and state.detail and type(ev.value) == "string" then
 				local q_num = tonumber(ev.value)
 				if q_num then
@@ -2668,6 +2981,7 @@ local board: BlockDef<State> = {
 				submit_archive(state, state.detail.task.id, true, state.detail.confirm_status, state.detail.confirm_completed)
 			elseif ev.act == "mode-overview" then
 				cancel_scope_load(state)
+				clear_transient_confirms(state)
 				state.section_revision += 1
 				state.section_loading = false
 				state.mode = "overview"
@@ -2678,8 +2992,62 @@ local board: BlockDef<State> = {
 				state.picker = nil
 				state.search_focused = false
 				state.global_search_focused = false
+			elseif ev.act == "mode-settings" then
+				cancel_scope_load(state)
+				clear_transient_confirms(state)
+				state.section_revision += 1
+				state.section_loading = false
+				state.mode = "settings"
+				state.detail = nil
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
+				state.picker = nil
+				state.search_focused = false
+				state.global_search_focused = false
+				load_settings(state, cx)
+			elseif ev.act == "run-doctor" then
+				run_doctor(state, cx, false)
+			elseif ev.act == "prompt-doctor-fix" and can_write(state) then
+				state.doctor_fix_confirm = true
+			elseif ev.act == "cancel-doctor-fix" then
+				state.doctor_fix_confirm = false
+			elseif ev.act == "confirm-doctor-fix" and can_write(state) then
+				run_doctor(state, cx, true)
+			elseif ev.act == "toggle-board-lanes" then
+				state.archive_done_confirm = nil
+				state.board_lanes = not state.board_lanes
+			elseif ev.act == "prompt-archive-done" and can_write(state) then
+				local target_label = if type(ev.value) == "string" and ev.value ~= "" then ev.value else nil
+				for _, col in state.columns do
+					if not col.unknown then
+						local sk = string.lower(data.trim(col.label))
+						local is_done = sk == "done" or sk == "completed" or sk == "complete" or sk == "closed"
+						if is_done and #col.tasks > 0 and (not target_label or col.label == target_label) then
+							local snapshot: { { id: string, title: string } } = {}
+							for _, t in col.tasks do
+								table.insert(snapshot, { id = t.id, title = t.title })
+							end
+							state.archive_done_confirm = { status = col.label, filtered = filters.is_active(state.filters), tasks = snapshot }
+							break
+						end
+					end
+				end
+			elseif ev.act == "cancel-archive-done" then
+				state.archive_done_confirm = nil
+			elseif ev.act == "confirm-archive-done" and can_write(state) then
+				submit_archive_all_done(state, cx)
+			elseif ev.act == "stats-days-all" then
+				state.stats_days = ""; refresh(state, cx, true)
+			elseif ev.act == "stats-days-90" then
+				state.stats_days = "90"; refresh(state, cx, true)
+			elseif ev.act == "stats-days-30" then
+				state.stats_days = "30"; refresh(state, cx, true)
+			elseif ev.act == "stats-days-14" then
+				state.stats_days = "14"; refresh(state, cx, true)
 			elseif ev.act == "mode-search" then
 				cancel_scope_load(state)
+				clear_transient_confirms(state)
 				state.section_revision += 1
 				state.section_loading = false
 				state.mode = "search"
@@ -2709,9 +3077,11 @@ local board: BlockDef<State> = {
 				state.mode = "tasks"
 				state.milestone_confirm = nil
 				state.milestone_error = nil
+				clear_transient_confirms(state)
 				state.search_focused = false
 				state.global_search_focused = false
 			elseif ev.act == "view-list" then
+				clear_transient_confirms(state)
 				state.mode = "tasks"
 				state.tasks_view = "list"
 				state.search_focused = false
@@ -2720,14 +3090,58 @@ local board: BlockDef<State> = {
 				end
 			elseif ev.act == "view-board" then
 				cancel_scope_load(state)
+				clear_transient_confirms(state)
 				state.mode = "tasks"
 				state.tasks_view = "board"
 				state.search_focused = false
 			elseif ev.act == "view-flow" then
 				cancel_scope_load(state)
+				clear_transient_confirms(state)
 				state.mode = "tasks"
 				state.tasks_view = "flow"
 				state.search_focused = false
+			elseif ev.act == "view-calendar" then
+				cancel_scope_load(state)
+				clear_transient_confirms(state)
+				state.mode = "tasks"
+				state.tasks_view = "calendar"
+				state.search_focused = false
+			elseif ev.act == "cal-prev" then
+				local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, -1)
+				state.calendar_year = ny
+				state.calendar_month = nm
+			elseif ev.act == "cal-next" then
+				local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, 1)
+				state.calendar_year = ny
+				state.calendar_month = nm
+			elseif ev.act == "cal-today" then
+				local now = os.date("*t") :: any
+				state.calendar_year = now.year
+				state.calendar_month = now.month
+			elseif ev.act == "cal-field-due" then
+				state.calendar_field = "due"
+			elseif ev.act == "cal-field-updated" then
+				state.calendar_field = "updated"
+			elseif ev.act == "cal-toggle-day" and type(ev.value) == "string" then
+				state.calendar_expanded_days[ev.value] = not state.calendar_expanded_days[ev.value]
+			elseif ev.act == "cal-toggle-undated" then
+				state.calendar_undated_open = not state.calendar_undated_open
+			elseif ev.act == "cal-add-task" and type(ev.value) == "string" then
+				start_create(state, cx, nil, nil, ev.value)
+			elseif ev.act == "cal-open-milestone" and type(ev.value) == "string" then
+				cancel_scope_load(state)
+				clear_transient_confirms(state)
+				state.section_revision += 1
+				state.section_loading = false
+				state.mode = "milestones"
+				state.milestone_collapsed[ev.value] = false
+				state.detail = nil
+				state.section_detail = nil
+				state.record_confirm = nil
+				state.section_error = nil
+				state.picker = nil
+				state.search_focused = false
+				state.global_search_focused = false
 			elseif ev.act == "open-task" and type(ev.value) == "string" then
 				state.section_detail = nil
 				state.record_confirm = nil
@@ -2745,6 +3159,7 @@ local board: BlockDef<State> = {
 				state.list_collapsed[ev.value] = not state.list_collapsed[ev.value]
 			elseif ev.act == "mode-milestones" then
 				cancel_scope_load(state)
+				clear_transient_confirms(state)
 				state.section_revision += 1
 				state.section_loading = false
 				state.mode = "milestones"

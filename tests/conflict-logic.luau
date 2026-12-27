@@ -8,6 +8,7 @@ local writes = require("../src/backlog-write")
 local ms_helpers = require("../src/backlog-milestone")
 local flow = require("../src/backlog-flow")
 local records = require("../src/backlog-records")
+local markdown = require("../src/backlog-markdown")
 
 local function check(key, base, draft, saved, previous_conflict, expected, conflict)
 	local value, has_conflict = merge.field(key, base, draft, saved, previous_conflict)
@@ -593,6 +594,102 @@ do
 	assert(st and st.summary.openTasks == 3 and st.summary.waitingOnHumanCount == 2 and st.waiting.openQuestionsCount == 1)
 	assert(st.bottlenecks.unblockers.total == 1 and st.rigor.acceptanceCriteria.percentage == 50)
 	assert(data.statistics(tern.json.encode({ schemaVersion = 2, kind = "task-list" })) == nil)
+end
+
+-- v0.3: Markdown parser, config parser, workspace parser, trends & timings.
+do
+	local blocks = markdown.parse_blocks("# Title\n\nHello **world** and `code`\n- Item 1\n1. Step 1\n> Note\n```lua\nlocal x = 1\n```")
+	assert(#blocks == 6)
+	assert(blocks[1].kind == "heading" and blocks[1].level == 1 and blocks[1].text == "Title")
+	assert(blocks[2].kind == "paragraph")
+	assert(blocks[3].kind == "bullet" and blocks[3].text == "Item 1")
+	assert(blocks[4].kind == "ordered" and blocks[4].marker == "1." and blocks[4].text == "Step 1")
+	assert(blocks[5].kind == "quote" and blocks[5].text == "Note")
+	assert(blocks[6].kind == "code" and blocks[6].text == "local x = 1")
+
+	local inline = markdown.parse_inline("Use `foo` and **bar** or [Docs](https://example.com)!")
+	assert(#inline == 7 and inline[2].kind == "code" and inline[2].text == "foo" and inline[4].kind == "bold" and inline[4].text == "bar")
+	assert(inline[6].kind == "link" and inline[6].text == "Docs" and inline[6].url == "https://example.com")
+
+	local stray = markdown.parse_inline("See [WIP] and [Guide](https://example.org) with ` unclosed and **bold**")
+	local saw_link, saw_bold = false, false
+	for _, part in stray do
+		if part.kind == "link" and part.text == "Guide" and part.url == "https://example.org" then saw_link = true end
+		if part.kind == "bold" and part.text == "bold" then saw_bold = true end
+	end
+	assert(saw_link and saw_bold, "unmatched [ or ` must not swallow later inline tokens")
+
+	local cfg = data.parse_config("Configuration:\n  projectName: demo\n  defaultStatus: To Do\n  zeroPaddedIds: 3\n")
+	assert(#cfg == 3 and cfg[1].key == "projectName" and cfg[1].value == "demo" and cfg[3].value == "3")
+
+	local ws = data.workspace_projects(tern.json.encode({
+		schemaVersion = 2,
+		kind = "workspace-list",
+		projects = { { key = "api", name = "API", path = "packages/api", taskCount = 4 } },
+	}))
+	assert(ws and #ws == 1 and ws[1].key == "api" and ws[1].taskCount == 4)
+	assert(data.workspace_projects(tern.json.encode({ schemaVersion = 2, kind = "wrong", projects = {} })) == nil)
+
+	local st2 = data.statistics(tern.json.encode({
+		schemaVersion = 2,
+		kind = "statistics",
+		summary = { totalTasks = 2 },
+		trends = { createdInWindow = 2, completedInWindow = 1, avgCompletedPerWeek = 1, weeklySeries = { { label = "12-21", created = 2, completed = 1, netDelta = 1, cumulativeOpen = 1 } } },
+		timings = { activeWipAge = { count = 1, averageDays = 2.5, medianDays = 2.5, p85Days = 2.5 } },
+	}))
+	assert(st2 and st2.trends.createdInWindow == 2 and #st2.trends.weeklySeries == 1 and st2.timings.activeWipAge.averageDays == 2.5)
+end
+
+do
+	local cal = require("../src/backlog-calendar")
+	assert(cal.is_leap_year(2024) == true and cal.is_leap_year(2026) == false and cal.is_leap_year(2000) == true and cal.is_leap_year(1900) == false)
+	assert(cal.days_in_month(2024, 2) == 29 and cal.days_in_month(2026, 2) == 28 and cal.days_in_month(2026, 4) == 30)
+	local y1, m1 = cal.shift_month(2026, 12, 1)
+	assert(y1 == 2027 and m1 == 1)
+	local y2, m2 = cal.shift_month(2026, 1, -1)
+	assert(y2 == 2025 and m2 == 12)
+	assert(cal.weekday_mon(1970, 1, 1) == 4, "1970-01-01 must be Thursday")
+	assert(cal.weekday_mon(2026, 12, 27) == 7, "2026-12-27 must be Sunday")
+	assert(cal.extract_date("2026-12-05") == "2026-12-05")
+	assert(cal.extract_date("2026-02-30") == nil, "invalid calendar date rejected")
+	assert(cal.extract_date("2026-02-30T10:00:00Z") == nil, "invalid ISO calendar date rejected")
+	assert(cal.extract_date("2026-12-05T25:00:00Z") == nil, "invalid ISO time rejected")
+	local iso_ok = cal.extract_date("2026-12-05T12:00:00Z")
+	assert(iso_ok ~= nil and string.match(iso_ok, "^%d%d%d%d%-%d%d%-%d%d$"), "valid ISO date parsed")
+	local md_h = markdown.parse_blocks("##### Deep `heading`\n###### Level six")
+	assert(#md_h == 2 and md_h[1].kind == "heading" and md_h[1].level == 5 and md_h[2].kind == "heading" and md_h[2].level == 6)
+	local md_h_inline = markdown.parse_inline(md_h[1].text)
+	assert(md_h_inline[2] and md_h_inline[2].kind == "code" and md_h_inline[2].text == "heading")
+	assert(cal.is_overdue("2026-12-20", "2026-12-27", false) == true)
+	assert(cal.is_overdue("2026-12-20", "2026-12-27", true) == false)
+	assert(cal.is_overdue("2026-12-27", "2026-12-27", false) == false)
+
+	local grid = cal.build_month(2026, 12, "2026-12-27", {
+		{ id = "TASK-2", title = "Low", status = "To Do", priority = "low", dueDate = "2026-12-15" },
+		{ id = "TASK-1", title = "High", status = "To Do", priority = "high", dueDate = "2026-12-15" },
+		{ id = "TASK-3", title = "Undated", status = "To Do" },
+		{ id = "TASK-4", title = "Next", status = "To Do", dueDate = "2027-01-02" },
+	}, {
+		{ id = "m-0", title = "v1.0", dueDate = "2026-12-20" },
+		{ id = "m-1", title = "Old", dueDate = "2026-12-10", archived = true },
+	}, "due")
+	assert(grid.label == "December 2026")
+	assert(grid.dated_count == 2)
+	assert(#grid.undated_tasks == 1 and grid.undated_tasks[1].id == "TASK-3")
+	local found_15, found_20, found_10, found_today = nil, nil, nil, nil
+	for _, w in grid.weeks do
+		assert(#w == 7)
+		for _, d in w do
+			if d.date == "2026-12-15" then found_15 = d end
+			if d.date == "2026-12-20" then found_20 = d end
+			if d.date == "2026-12-10" then found_10 = d end
+			if d.is_today then found_today = d end
+		end
+	end
+	assert(found_15 and #found_15.tasks == 2 and found_15.tasks[1].id == "TASK-1", "sorted by priority")
+	assert(found_20 and #found_20.milestones == 1 and found_20.milestones[1].id == "m-0")
+	assert(found_10 and #found_10.milestones == 0, "archived milestones excluded")
+	assert(found_today and found_today.date == "2026-12-27")
 end
 
 return true

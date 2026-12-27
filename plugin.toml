@@ -1,8 +1,8 @@
 schema = 1
 id = "backlog"
 name = "Backlog Board"
-version = "0.2.0"
-description = "Open a native Backlog.md pane with Overview, Tasks, Milestones, Drafts, Docs, Decisions, and Global Search."
+version = "0.3.0"
+description = "Open a native Backlog.md pane with Overview, Tasks (List, Board, Lanes, Flow, Calendar), Milestones, Drafts, Docs, Decisions, Global Search, and Settings."
 host = "src/host.luau"
 window = "src/window.luau"
 styles = ["board.css"]

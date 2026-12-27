@@ -412,6 +412,11 @@ export type SearchResult = {
 	data: any,
 }
 
+export type ConfigEntry = { key: string, value: string }
+export type WorkspaceProject = { key: string, name: string?, path: string?, taskCount: number? }
+export type WeeklyPoint = { label: string, created: number, completed: number, netDelta: number, cumulativeOpen: number }
+export type TimingMetric = { count: number, averageDays: number, medianDays: number, p85Days: number }
+
 export type StatsSnapshot = {
 	summary: {
 		totalTasks: number,
@@ -429,6 +434,18 @@ export type StatsSnapshot = {
 		dueSoonCount: number,
 		openBugCount: number,
 		waitingOnHumanCount: number,
+	},
+	trends: {
+		createdInWindow: number,
+		completedInWindow: number,
+		netDelta: number,
+		avgCompletedPerWeek: number,
+		weeklySeries: { WeeklyPoint },
+	},
+	timings: {
+		cycleTime: TimingMetric,
+		activeWipAge: TimingMetric,
+		backlogAge: TimingMetric,
 	},
 	waiting: {
 		total: number,
@@ -512,6 +529,18 @@ local function pct_field(value: any): { checked: number, total: number, percenta
 	return { checked = num(value.checked), total = num(value.total), percentage = num(value.percentage) }
 end
 
+local function timing_field(value: any): TimingMetric
+	if type(value) ~= "table" then
+		return { count = 0, averageDays = 0, medianDays = 0, p85Days = 0 }
+	end
+	return {
+		count = num(value.count),
+		averageDays = num(value.averageDays),
+		medianDays = num(value.medianDays),
+		p85Days = num(value.p85Days),
+	}
+end
+
 local function statistics(stdout: string): StatsSnapshot?
 	local record = envelope(stdout, "statistics")
 	if not record or type(record.summary) ~= "table" then
@@ -522,6 +551,20 @@ local function statistics(stdout: string): StatsSnapshot?
 	local b = if type(record.bottlenecks) == "table" then record.bottlenecks else {}
 	local d = if type(record.distributions) == "table" then record.distributions else {}
 	local r = if type(record.rigor) == "table" then record.rigor else {}
+	local tr = if type(record.trends) == "table" then record.trends else {}
+	local tm = if type(record.timings) == "table" then record.timings else {}
+	local weekly: { WeeklyPoint } = {}
+	for _, pt in list_field(tr.weeklySeries) do
+		if type(pt) == "table" and type(pt.label) == "string" then
+			table.insert(weekly, {
+				label = pt.label,
+				created = num(pt.created),
+				completed = num(pt.completed),
+				netDelta = num(pt.netDelta),
+				cumulativeOpen = num(pt.cumulativeOpen),
+			})
+		end
+	end
 	return {
 		summary = {
 			totalTasks = num(s.totalTasks),
@@ -539,6 +582,18 @@ local function statistics(stdout: string): StatsSnapshot?
 			dueSoonCount = num(s.dueSoonCount),
 			openBugCount = num(s.openBugCount),
 			waitingOnHumanCount = num(s.waitingOnHumanCount),
+		},
+		trends = {
+			createdInWindow = num(tr.createdInWindow),
+			completedInWindow = num(tr.completedInWindow),
+			netDelta = num(tr.netDelta),
+			avgCompletedPerWeek = num(tr.avgCompletedPerWeek),
+			weeklySeries = weekly,
+		},
+		timings = {
+			cycleTime = timing_field(tm.cycleTime),
+			activeWipAge = timing_field(tm.activeWipAge),
+			backlogAge = timing_field(tm.backlogAge),
 		},
 		waiting = {
 			total = num(w.total),
@@ -574,6 +629,41 @@ local function statistics(stdout: string): StatsSnapshot?
 	}
 end
 
+local function parse_config(stdout: string): { ConfigEntry }
+	local out: { ConfigEntry } = {}
+	for _, line in string.split(string.gsub(stdout, "\r\n", "\n"), "\n") do
+		local k, v = string.match(line, "^%s+([%w_]+):%s*(.*)$")
+		if k then
+			table.insert(out, { key = k, value = v })
+		end
+	end
+	return out
+end
+
+local function workspace_projects(stdout: string): { WorkspaceProject }?
+	local record = envelope(stdout, "workspace-list")
+	if not record or not array(record.projects) then
+		return nil
+	end
+	local out: { WorkspaceProject } = {}
+	for _, entry in record.projects do
+		if type(entry) == "table" then
+			local key = if type(entry.key) == "string" then entry.key
+				elseif type(entry.id) == "string" then entry.id
+				else nil
+			if key then
+				table.insert(out, {
+					key = key,
+					name = if type(entry.name) == "string" then entry.name else key,
+					path = if type(entry.path) == "string" then entry.path else nil,
+					taskCount = if type(entry.taskCount) == "number" then entry.taskCount else nil,
+				})
+			end
+		end
+	end
+	return out
+end
+
 return {
 	trim = trim,
 	envelope = envelope,
@@ -590,4 +680,6 @@ return {
 	decision_details = decision_details,
 	search_results = search_results,
 	statistics = statistics,
+	parse_config = parse_config,
+	workspace_projects = workspace_projects,
 }

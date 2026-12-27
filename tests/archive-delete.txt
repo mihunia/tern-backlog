@@ -12,7 +12,7 @@ click "[data-id*='archive-task']"
 plugins expect "Confirm archive"
 click "[data-id*='confirm-archive-btn']"
 expect-node "[data-role='backlog-column']"
-plugins expect "2 tasks"
+plugins expect "1 of 2"
 
 # Move to Done column and delete the completed task via inline confirmation.
 key Right
@@ -23,7 +23,7 @@ click "[data-id*='delete-task']"
 plugins expect "Completed history will be permanently removed."
 click "[data-id*='confirm-delete-btn']"
 expect-node "[data-role='backlog-column']"
-plugins expect "1 task"
+plugins expect "0 of 1"
 
 # Open delete confirmation for an unfinished task, complete it externally, and verify deletion aborts without --force.
 key Left
@@ -39,5 +39,5 @@ focus right
 click "[data-id*='confirm-delete-btn']"
 plugins expect "moved to Done after you opened confirmation"
 key Escape
-plugins expect "1 task"
+plugins expect "1 of 1"
 plugins expect "Race target"

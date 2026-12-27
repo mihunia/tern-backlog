@@ -1,0 +1,51 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init v03-ui --defaults >/dev/null && backlog milestone add --due-date='2027-01-15' -- 'v1.0 Launch' >/dev/null && backlog task create --status='To Do' --priority=high --type=feature --labels='core,ui' --assignee='@Mihai' --ac='Support archive' --ac='Keep list synced' --milestone='m-0' -- 'Add archive actions to section details' >/dev/null && backlog task ask TASK-1 'Should archive close the detail view?' >/dev/null && backlog task create --status='Done' --priority=low --type=chore --milestone='m-0' -- 'Init repo' >/dev/null && backlog task create --status='In Progress' --priority=medium --type=bug -- 'Fix layout' >/dev/null && backlog doc create --content=$'# Guide\n\nUse `backlog` for **tasks**.\n\n- Fast\n- Local' -- 'Quick Guide' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Add archive actions to section details"
+plugins expect "○ 0/2"
+zoom
+shot board-feedback
+
+# Board milestone lanes toggle
+click "[data-id*='lanes-toggle']"
+plugins expect "v1.0 Launch"
+plugins expect "No milestone"
+plugins expect "Add archive actions to section details"
+shot lanes
+
+click "[data-id*='lanes-toggle']"
+plugins expect "Init repo"
+
+# Archive all Done column action
+click "[data-id*='archive-done']"
+plugins expect "Confirm archive"
+click "[data-id*='confirm-archive-done']"
+plugins expect "0 of 2"
+
+# Overview trends + window pills
+click "[data-id*='mode-overview']"
+plugins expect "Weekly activity"
+plugins expect "Types, assignees & labels"
+shot overview-v03
+
+click "[data-id*='sw-30']"
+plugins expect "Weekly activity"
+
+# Docs Markdown rendering
+click "[data-id*='mode-docs']"
+plugins expect "Quick Guide"
+click "[data-id*='doc-doc-1.row.right.open']"
+plugins expect "Guide"
+plugins expect "Fast"
+shot doc-markdown
+
+# Settings & Health Check
+click "[data-id*='close-section-detail']"
+plugins expect "Quick Guide"
+click "[data-id*='mode-settings']"
+plugins expect "projectName"
+click "[data-id*='run-doctor']"
+plugins expect "No duplicate IDs"
+shot settings
