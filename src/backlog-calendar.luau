@@ -30,6 +30,11 @@ local MONTH_NAMES = {
 	"July", "August", "September", "October", "November", "December",
 }
 
+local SHORT_MONTH_NAMES = {
+	"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+	"Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+}
+
 local WEEKDAY_LABELS = { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" }
 
 local PRIORITY_RANK: { [string]: number } = {
@@ -119,15 +124,44 @@ local function extract_date(value: string?): string?
 	return format_ymd(year, month, day)
 end
 
--- Returns weekday index with Monday = 1 .. Sunday = 7 (civil calendar math, DST-free).
-local function weekday_mon(year: number, month: number, day: number): number
+-- Civil date <-> days since 1970-01-01 (Howard Hinnant's algorithm, DST-free).
+local function days_from_civil(year: number, month: number, day: number): number
 	local y = if month <= 2 then year - 1 else year
 	local era = y // 400
 	local yoe = y - era * 400
 	local doy = (153 * (if month > 2 then month - 3 else month + 9) + 2) // 5 + day - 1
 	local doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-	local days = era * 146097 + doe - 719468
-	return ((days + 3) % 7) + 1
+	return era * 146097 + doe - 719468
+end
+
+local function civil_from_days(z: number): (number, number, number)
+	local zz = z + 719468
+	local era = zz // 146097
+	local doe = zz - era * 146097
+	local yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+	local y = yoe + era * 400
+	local doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+	local mp = (5 * doy + 2) // 153
+	local d = doy - (153 * mp + 2) // 5 + 1
+	local m = if mp < 10 then mp + 3 else mp - 9
+	if m <= 2 then
+		y += 1
+	end
+	return y, m, d
+end
+
+local function shift_days(date_str: string, delta: number): string
+	local year, month, day = parse_ymd(date_str)
+	if not year or not month or not day then
+		return date_str
+	end
+	local ny, nm, nd = civil_from_days(days_from_civil(year, month, day) + delta)
+	return format_ymd(ny, nm, nd)
+end
+
+-- Returns weekday index with Monday = 1 .. Sunday = 7 (civil calendar math, DST-free).
+local function weekday_mon(year: number, month: number, day: number): number
+	return ((days_from_civil(year, month, day) + 3) % 7) + 1
 end
 
 local function shift_month(year: number, month: number, delta: number): (number, number)
@@ -158,19 +192,13 @@ local function is_overdue(date_str: string, today: string, done: boolean): boole
 	return not done and date_str < today
 end
 
-local function build_month(
-	year: number,
-	month: number,
-	today: string,
+local function index_items(
 	tasks: { Task },
 	milestones: { Milestone },
 	date_field: DateField
-): CalendarGrid
+): ({ [string]: { Task } }, { Task }, { [string]: { Milestone } })
 	local by_date_tasks: { [string]: { Task } } = {}
 	local undated_tasks: { Task } = {}
-	local month_prefix = string.format("%04d-%02d-", year, month)
-	local dated_count = 0
-
 	for _, task in tasks do
 		local raw_date = if date_field == "due"
 			then task.dueDate
@@ -181,9 +209,6 @@ local function build_month(
 				by_date_tasks[date_key] = {}
 			end
 			table.insert(by_date_tasks[date_key], task)
-			if string.sub(date_key, 1, 8) == month_prefix then
-				dated_count += 1
-			end
 		else
 			table.insert(undated_tasks, task)
 		end
@@ -203,6 +228,25 @@ local function build_month(
 				end
 				table.insert(by_date_milestones[m_date], m)
 			end
+		end
+	end
+	return by_date_tasks, undated_tasks, by_date_milestones
+end
+
+local function build_month(
+	year: number,
+	month: number,
+	today: string,
+	tasks: { Task },
+	milestones: { Milestone },
+	date_field: DateField
+): CalendarGrid
+	local by_date_tasks, undated_tasks, by_date_milestones = index_items(tasks, milestones, date_field)
+	local month_prefix = string.format("%04d-%02d-", year, month)
+	local dated_count = 0
+	for date_key, bucket in by_date_tasks do
+		if string.sub(date_key, 1, 8) == month_prefix then
+			dated_count += #bucket
 		end
 	end
 
@@ -258,6 +302,61 @@ local function build_month(
 	}
 end
 
+local function week_label(y1: number, m1: number, d1: number, y2: number, m2: number, d2: number): string
+	local sm1 = SHORT_MONTH_NAMES[m1] or tostring(m1)
+	local sm2 = SHORT_MONTH_NAMES[m2] or tostring(m2)
+	if y1 == y2 and m1 == m2 then
+		return string.format("%d–%d %s %d", d1, d2, sm1, y1)
+	elseif y1 == y2 then
+		return string.format("%d %s – %d %s %d", d1, sm1, d2, sm2, y1)
+	end
+	return string.format("%d %s %d – %d %s %d", d1, sm1, y1, d2, sm2, y2)
+end
+
+local function build_week(
+	anchor_date: string,
+	today: string,
+	tasks: { Task },
+	milestones: { Milestone },
+	date_field: DateField
+): CalendarGrid
+	local ay, am, ad = parse_ymd(anchor_date)
+	if not ay or not am or not ad then
+		ay, am, ad = parse_ymd(today)
+	end
+	local y = ay :: number
+	local m = am :: number
+	local d = ad :: number
+	local by_date_tasks, undated_tasks, by_date_milestones = index_items(tasks, milestones, date_field)
+	local start_days = days_from_civil(y, m, d) - (weekday_mon(y, m, d) - 1)
+	local week: { CalendarDay } = {}
+	local dated_count = 0
+	for offset = 0, 6 do
+		local cy, cm, cd = civil_from_days(start_days + offset)
+		local date_str = format_ymd(cy, cm, cd)
+		local day_tasks = by_date_tasks[date_str] or {}
+		dated_count += #day_tasks
+		table.insert(week, {
+			date = date_str,
+			day = cd,
+			in_month = true,
+			is_today = date_str == today,
+			tasks = day_tasks,
+			milestones = by_date_milestones[date_str] or {},
+		})
+	end
+	local y1, m1, d1 = civil_from_days(start_days)
+	local y2, m2, d2 = civil_from_days(start_days + 6)
+	return {
+		year = y,
+		month = m,
+		label = week_label(y1, m1, d1, y2, m2, d2),
+		weeks = { week },
+		undated_tasks = undated_tasks,
+		dated_count = dated_count,
+	}
+end
+
 return {
 	WEEKDAY_LABELS = WEEKDAY_LABELS,
 	is_leap_year = is_leap_year,
@@ -266,8 +365,10 @@ return {
 	parse_ymd = parse_ymd,
 	extract_date = extract_date,
 	weekday_mon = weekday_mon,
+	shift_days = shift_days,
 	shift_month = shift_month,
 	month_label = month_label,
 	is_overdue = is_overdue,
 	build_month = build_month,
+	build_week = build_week,
 }

@@ -692,4 +692,158 @@ do
 	assert(found_today and found_today.date == "2026-12-27")
 end
 
+do
+	local paths = require("../src/backlog-path")
+	assert(paths.is_absolute("/Users/zero/repo", false) == true)
+	assert(paths.is_absolute("C:\\Users\\zero\\repo", false) == false)
+	assert(paths.is_absolute("C:\\Users\\zero\\repo", true) == true)
+	assert(paths.is_absolute("c:/Users/zero/repo", true) == true)
+	assert(paths.is_windows_path("\\\\?\\C:\\Users\\zero\\repo", false) == true)
+	assert(paths.is_windows_path("\\\\?\\UNC\\server\\share\\repo", false) == true)
+	assert(paths.is_windows_path("//Users/zero/repo", false) == false)
+	assert(paths.is_absolute("\\\\?\\C:\\Users\\zero\\repo", true) == true)
+	assert(paths.is_absolute("\\\\server\\share\\repo", true) == true)
+	assert(paths.is_absolute("//server/share/repo", true) == true)
+	assert(paths.is_absolute("C:relative", true) == false)
+	assert(paths.is_absolute("relative/path", true) == false)
+	assert(paths.is_absolute("/usr/local/bin", true) == false)
+	assert(paths.is_absolute("", true) == false)
+	assert(paths.is_absolute(nil, true) == false)
+
+	assert(paths.normalize("C:\\Users\\Zero\\Repo\\\r\n", true) == "c:/Users/Zero/Repo")
+	assert(paths.normalize("\\\\?\\C:\\Users\\Zero\\Repo\\", true) == "c:/Users/Zero/Repo")
+	assert(paths.normalize("\\\\?\\UNC\\server\\share\\repo\\", true) == "//server/share/repo")
+	assert(paths.normalize("C:\\", true) == "c:/")
+	assert(paths.normalize("/Users/zero/repo/\n", false) == "/Users/zero/repo")
+	assert(paths.normalize("/", false) == "/")
+
+	assert(paths.same_path("C:\\Users\\Zero\\Repo", "c:/users/zero/repo/", true) == true)
+	assert(paths.same_path("\\\\?\\C:\\Users\\Zero\\Repo", "c:/users/zero/repo", true) == true)
+	assert(paths.same_path("/Users/Zero/Repo", "/Users/zero/repo", false) == false)
+	assert(paths.same_path("//Users/Zero/Repo", "//Users/zero/repo", false) == false, "POSIX // paths stay case-sensitive")
+
+	assert(paths.is_inside("C:\\Repo", "c:/repo/sub/dir", true) == true)
+	assert(paths.is_inside("C:\\Repo", "C:\\Repo2\\sub", true) == false)
+	assert(paths.is_inside("C:\\", "C:\\Repo", true) == true)
+	assert(paths.is_inside("/repo", "/repo/sub", false) == true)
+	assert(paths.is_inside("/repo", "/repo2/sub", false) == false)
+	assert(paths.is_inside("/", "/repo", false) == true)
+
+	assert(paths.parent_dir("C:\\Users\\Zero", true) == "c:/Users")
+	assert(paths.parent_dir("C:\\Users", true) == "c:/")
+	assert(paths.parent_dir("C:\\", true) == nil)
+	assert(paths.parent_dir("\\\\server\\share\\repo", true) == "//server/share")
+	assert(paths.parent_dir("\\\\server\\share", true) == nil)
+	assert(paths.parent_dir("/Users/zero", false) == "/Users")
+	assert(paths.parent_dir("/Users", false) == "/")
+	assert(paths.parent_dir("/", false) == nil)
+
+	assert(paths.join("C:\\Repo\\", "backlog\\tasks\\t-1.md", true) == "c:/Repo/backlog/tasks/t-1.md")
+	assert(paths.join("C:\\", "repo", true) == "c:/repo")
+	assert(paths.join("/repo/", "backlog/tasks/t-1.md", false) == "/repo/backlog/tasks/t-1.md")
+
+	assert(paths.is_safe_relative("backlog/tasks/task-1.md") == true)
+	assert(paths.is_safe_relative("guides\\intro") == true)
+	assert(paths.is_safe_relative("..\\secret") == false)
+	assert(paths.is_safe_relative("a/../b") == false)
+	assert(paths.is_safe_relative("C:\\abs\\file") == false)
+	assert(paths.is_safe_relative("C:rel") == false)
+	assert(paths.is_safe_relative("/abs/file") == false)
+	assert(paths.is_safe_relative("") == false)
+
+	assert(paths.pwd_command(true)[1] == "powershell.exe")
+	assert(string.find(paths.pwd_command(true)[5], "ErrorActionPreference = 'Stop'", 1, true) ~= nil)
+	assert(string.find(paths.pwd_command(true)[5], "LinkType", 1, true) ~= nil)
+	assert(paths.pwd_command(false)[1] == "/bin/pwd")
+	local sym_cmd = paths.check_not_symlink_command("C:\\it's\\file.md", true)
+	assert(sym_cmd[1] == "powershell.exe")
+	assert(string.find(sym_cmd[5], "ErrorActionPreference = 'Stop'", 1, true) ~= nil, "fails closed on Get-Item errors")
+	assert(string.find(sym_cmd[5], "null -eq $i", 1, true) ~= nil, "exits non-zero when item missing")
+	assert(string.find(sym_cmd[5], "it''s", 1, true) ~= nil, "escapes single quotes for PowerShell")
+	assert(paths.check_not_symlink_command("/repo/file.md", false)[1] == "/bin/test")
+
+	local fake_env = function(name: string): string?
+		if name == "APPDATA" then return "C:\\Users\\z\\AppData\\Roaming" end
+		if name == "Path" then return '"C:\\Program Files\\nodejs";/usr/local/bin;relative\\dir;D:\\tools\\' end
+		return nil
+	end
+	local cands = paths.windows_candidates(fake_env)
+	assert(table.find(cands, "c:/Users/z/AppData/Roaming/npm/backlog.cmd") ~= nil)
+	assert(table.find(cands, "c:/Program Files/nodejs/backlog.cmd") ~= nil, "strips quotes and reads Path")
+	assert(table.find(cands, "d:/tools/backlog.cmd") ~= nil)
+	assert(table.find(cands, "/usr/local/bin/backlog.exe") == nil, "ignores POSIX entries in Windows PATH")
+end
+
+do
+	local f = filters.empty()
+	f.waiting_only = true
+	assert(filters.is_active(f) == true)
+	assert(filters.matches({ id = "TASK-1", title = "Q", status = "To Do", openQuestionCount = 1 }, f, nil, "2026-12-28") == true)
+	assert(filters.matches({ id = "TASK-2", title = "No Q", status = "To Do", openQuestionCount = 0 }, f, nil, "2026-12-28") == false)
+	filters.reset(f)
+	assert(filters.is_active(f) == false)
+
+	f.overdue_only = true
+	assert(filters.matches({ id = "TASK-1", title = "Late", status = "To Do", dueDate = "2026-12-20" }, f, nil, "2026-12-28") == true)
+	assert(filters.matches({ id = "TASK-2", title = "Done", status = "Done", dueDate = "2026-12-20" }, f, nil, "2026-12-28") == false)
+	assert(filters.matches({ id = "TASK-3", title = "Today", status = "To Do", dueDate = "2026-12-28" }, f, nil, "2026-12-28") == false)
+	filters.reset(f)
+
+	f.blocked_only = true
+	assert(filters.matches({ id = "TASK-1", title = "Blk", status = "To Do", isBlocked = true }, f, nil, "2026-12-28") == true)
+	assert(filters.matches({ id = "TASK-2", title = "Ok", status = "To Do", isBlocked = false }, f, nil, "2026-12-28") == false)
+
+	assert(data.config_spec("autoCommit") ~= nil and data.config_spec("autoCommit").kind == "bool")
+	assert(data.config_spec("taskPrefix") == nil)
+	local bv, berr = data.validate_config_value("autoCommit", "TRUE")
+	assert(bv == "true" and berr == nil)
+	local _, berr2 = data.validate_config_value("autoCommit", "maybe")
+	assert(berr2 ~= nil)
+	local _, perr = data.validate_config_value("defaultPort", "70000")
+	assert(perr ~= nil)
+	local pv, perr2 = data.validate_config_value("defaultPort", "6420")
+	assert(pv == "6420" and perr2 == nil)
+	local sv, serr = data.validate_config_value("defaultStatus", "in progress", { "To Do", "In Progress", "Done" })
+	assert(sv == "In Progress" and serr == nil)
+	local _, rerr = data.validate_config_value("statuses", "[]")
+	assert(rerr ~= nil)
+end
+
+do
+	local cal = require("../src/backlog-calendar")
+	assert(cal.shift_days("2026-12-28", 7) == "2027-01-04")
+	assert(cal.shift_days("2027-01-04", -7) == "2026-12-28")
+	assert(cal.shift_days("2024-02-28", 1) == "2024-02-29", "leap year day")
+	assert(cal.shift_days("2024-02-29", 1) == "2024-03-01")
+	assert(cal.shift_days("2026-02-28", 1) == "2026-03-01", "non-leap year")
+
+	local wk_same = cal.build_week("2026-12-16", "2026-12-16", {
+		{ id = "TASK-1", title = "Wed", status = "To Do", dueDate = "2026-12-16" },
+		{ id = "TASK-2", title = "Other week", status = "To Do", dueDate = "2026-12-28" },
+	}, {}, "due")
+	assert(wk_same.label == "14–20 Dec 2026", "got: " .. wk_same.label)
+	assert(#wk_same.weeks == 1 and #wk_same.weeks[1] == 7)
+	assert(wk_same.dated_count == 1)
+
+	local wk_cross = cal.build_week("2026-12-30", "2026-12-28", {
+		{ id = "TASK-1", title = "Mon", status = "To Do", dueDate = "2026-12-28" },
+		{ id = "TASK-2", title = "Sun", status = "To Do", dueDate = "2027-01-03" },
+	}, {}, "due")
+	assert(wk_cross.label == "28 Dec 2026 – 3 Jan 2027", "got: " .. wk_cross.label)
+	assert(wk_cross.dated_count == 2)
+
+	local wk_month = cal.build_week("2026-12-02", "2026-12-02", {}, {}, "due")
+	assert(wk_month.label == "30 Nov – 6 Dec 2026", "got: " .. wk_month.label)
+
+	local ws2 = data.workspace_projects(tern.json.encode({
+		schemaVersion = 2,
+		kind = "workspace-list",
+		projects = {
+			{ id = ".", name = "proj-a", path = "/tmp/a", openTasks = 3 },
+			{ id = "b", name = "proj-b", path = "/tmp/b", openTasks = 1, taskCount = 5 },
+		},
+	}))
+	assert(ws2 and #ws2 == 2 and ws2[1].taskCount == 3 and ws2[2].taskCount == 5, "openTasks fallback with taskCount precedence")
+end
+
 return true

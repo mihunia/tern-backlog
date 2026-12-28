@@ -640,6 +640,84 @@ local function parse_config(stdout: string): { ConfigEntry }
 	return out
 end
 
+export type ConfigSpec = {
+	kind: "bool" | "int" | "port" | "status" | "string",
+	min: number?,
+	max: number?,
+}
+
+local CONFIG_SPECS: { [string]: ConfigSpec } = {
+	projectName = { kind = "string" },
+	defaultEditor = { kind = "string" },
+	defaultAssignee = { kind = "string" },
+	dateFormat = { kind = "string" },
+	defaultStatus = { kind = "status" },
+	maxColumnWidth = { kind = "int", min = 1 },
+	defaultPort = { kind = "port", min = 1, max = 65535 },
+	zeroPaddedIds = { kind = "int", min = 0 },
+	activeBranchDays = { kind = "int", min = 0 },
+	autoOpenBrowser = { kind = "bool" },
+	hideEmptyColumns = { kind = "bool" },
+	remoteOperations = { kind = "bool" },
+	autoCommit = { kind = "bool" },
+	filesystemOnly = { kind = "bool" },
+	bypassGitHooks = { kind = "bool" },
+	autoAssignDocumentIds = { kind = "bool" },
+	checkActiveBranches = { kind = "bool" },
+}
+
+local function config_spec(key: string): ConfigSpec?
+	return CONFIG_SPECS[key]
+end
+
+local function validate_config_value(key: string, raw: string, valid_statuses: { string }?): (string?, string?)
+	local spec = CONFIG_SPECS[key]
+	if not spec then
+		return nil, "Configuration key \"" .. key .. "\" is read-only."
+	end
+	if string.find(raw, "%c") then
+		return nil, "Value cannot contain control characters."
+	end
+	local value = trim(raw)
+	if spec.kind == "bool" then
+		local lower = string.lower(value)
+		if lower == "true" or lower == "false" then
+			return lower, nil
+		end
+		return nil, key .. " must be true or false."
+	elseif spec.kind == "int" or spec.kind == "port" then
+		if not string.match(value, "^%d+$") then
+			return nil, key .. " must be a whole number."
+		end
+		local n = tonumber(value)
+		if not n then
+			return nil, key .. " must be a valid number."
+		end
+		if spec.min and n < spec.min then
+			return nil, key .. " must be at least " .. tostring(spec.min) .. "."
+		end
+		if spec.max and n > spec.max then
+			return nil, key .. " must be at most " .. tostring(spec.max) .. "."
+		end
+		return tostring(math.floor(n)), nil
+	elseif spec.kind == "status" then
+		if value == "" then
+			return nil, key .. " cannot be empty."
+		end
+		if valid_statuses and #valid_statuses > 0 then
+			local lower = string.lower(value)
+			for _, st in valid_statuses do
+				if string.lower(st) == lower then
+					return st, nil
+				end
+			end
+			return nil, key .. " must match one of the project statuses."
+		end
+		return value, nil
+	end
+	return value, nil
+end
+
 local function workspace_projects(stdout: string): { WorkspaceProject }?
 	local record = envelope(stdout, "workspace-list")
 	if not record or not array(record.projects) then
@@ -656,7 +734,9 @@ local function workspace_projects(stdout: string): { WorkspaceProject }?
 					key = key,
 					name = if type(entry.name) == "string" then entry.name else key,
 					path = if type(entry.path) == "string" then entry.path else nil,
-					taskCount = if type(entry.taskCount) == "number" then entry.taskCount else nil,
+					taskCount = if type(entry.taskCount) == "number" then entry.taskCount
+						elseif type(entry.openTasks) == "number" then entry.openTasks
+						else nil,
 				})
 			end
 		end
@@ -681,5 +761,7 @@ return {
 	search_results = search_results,
 	statistics = statistics,
 	parse_config = parse_config,
+	config_spec = config_spec,
+	validate_config_value = validate_config_value,
 	workspace_projects = workspace_projects,
 }

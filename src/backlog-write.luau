@@ -1,6 +1,7 @@
 --!strict
 
 local data = require("./backlog-data")
+local paths = require("./backlog-path")
 
 export type Move = { id: string, title: string, from: string, to: string }
 export type Reorder = {
@@ -63,9 +64,10 @@ export type DocOp = {
 	clear_content: boolean?,
 }
 export type DecisionOp = {
-	kind: "create" | "edit" | "accept" | "reject" | "archive" | "restore" | "delete",
+	kind: "create" | "edit" | "accept" | "reject" | "supersede" | "archive" | "restore" | "delete",
 	id: string?,
 	title: string?,
+	with_id: string?,
 	expected_title: string?,
 	expected_archived: boolean?,
 	expected_status: string?,
@@ -93,6 +95,10 @@ export type DemoteOp = {
 export type DoctorFix = {
 	on_output: (boolean, string) -> (),
 }
+export type ConfigOp = {
+	config_key: string,
+	value: string,
+}
 export type Request = {
 	key: string,
 	extra_keys: { string }?,
@@ -103,6 +109,7 @@ export type Request = {
 	reorder: Reorder?,
 	archive: Archive?,
 	doctor_fix: DoctorFix?,
+	config_op: ConfigOp?,
 	answer_op: AnswerOp?,
 	promote_answer_op: PromoteAnswerOp?,
 	demote_op: DemoteOp?,
@@ -132,7 +139,7 @@ local function diagnostic(result: ProcessResult): string
 end
 
 local function inside(root: string, path: string): boolean
-	return path == root or string.sub(path, 1, #root + 1) == root .. "/"
+	return paths.is_inside(root, path)
 end
 
 local function check_record_op(
@@ -374,20 +381,19 @@ local function perform(root: string, request: Request, finish: Finish)
 				return
 			end
 			local path = task.path
-			if type(path) ~= "string" or string.sub(path, 1, 1) == "/" or string.find(path, "%c")
-				or table.find(string.split(path, "/"), "..") or not tern.fs.exists(root .. "/" .. path)
-			then
+			if not paths.is_safe_relative(path) or not tern.fs.exists(paths.join(root, path)) then
 				report("This task has no local file in this checkout. Open the board from the checkout where the task lives.")
 				return
 			end
-			local parent = string.match(path, "^(.+)/[^/]+$")
-			local directory = if parent then root .. "/" .. parent else root
-			process(directory, { "/bin/pwd", "-P" }, function(result)
-				if result.status ~= 0 or not inside(root, string.gsub(result.stdout, "\n$", "")) then
+			local rel_norm = paths.normalize_rel(path)
+			local parent = string.match(rel_norm, "^(.+)/[^/]+$")
+			local directory = if parent then paths.join(root, parent) else root
+			process(directory, paths.pwd_command(), function(result)
+				if result.status ~= 0 or not inside(root, string.gsub(result.stdout, "\r?\n$", "")) then
 					report("The task file points outside this checkout.")
 					return
 				end
-				process(root, { "/bin/test", "!", "-L", root .. "/" .. path }, function(check)
+				process(root, paths.check_not_symlink_command(paths.join(root, rel_norm)), function(check)
 					if check.status ~= 0 then
 						report("The task file is a symbolic link. Open the task in its owning checkout.")
 						return
@@ -399,7 +405,7 @@ local function perform(root: string, request: Request, finish: Finish)
 							report("Backlog.md could not verify an active task with ID " .. id .. ". Refresh the board and try again.")
 							return
 						end
-						if latest.path ~= path then
+						if type(latest.path) ~= "string" or paths.normalize_rel(latest.path) ~= rel_norm then
 							report("The task file changed while you were editing. Refresh the task and retry.", "stale-task")
 							return
 						end
@@ -598,15 +604,16 @@ local function perform(root: string, request: Request, finish: Finish)
 		end)
 	end
 
-	read({ "/bin/pwd", "-P" }, function(stdout)
-		if string.gsub(stdout, "\n$", "") ~= root then
+	read(paths.pwd_command(), function(stdout)
+		if not paths.same_path(string.gsub(stdout, "\r?\n$", ""), root) then
 			finish(REOPEN)
 			return
 		end
 		read({ executable, "--project", ".", "statistics", "--json" }, function(stats)
 			local project = data.envelope(stats, "statistics")
 			local scope = project and project.scope
-			if type(scope) ~= "table" or scope.kind ~= "project" or scope.id ~= "." or scope.path ~= root
+			if type(scope) ~= "table" or scope.kind ~= "project" or scope.id ~= "."
+				or type(scope.path) ~= "string" or not paths.same_path(scope.path, root)
 				or type(scope.statuses) ~= "table"
 			then
 				finish(REOPEN)
@@ -639,6 +646,14 @@ local function perform(root: string, request: Request, finish: Finish)
 					df.on_output(false, msg)
 					finish(msg)
 				end)
+			elseif request.config_op then
+				local op = request.config_op
+				local normalized, val_err = data.validate_config_value(op.config_key, op.value, scope.statuses)
+				if val_err or normalized == nil then
+					finish(val_err or "Invalid configuration value.")
+					return
+				end
+				write({ executable, "--project", ".", "config", "set", "--", op.config_key, normalized }, nil)
 			elseif request.answer_op then
 				local op = request.answer_op
 				update_task(op.id, function()
@@ -890,6 +905,17 @@ local function perform(root: string, request: Request, finish: Finish)
 						if op.alternatives ~= nil then table.insert(args, "--alternatives=" .. op.alternatives) end
 						table.insert(args, "--")
 						table.insert(args, op.id or "")
+					elseif op.kind == "supersede" then
+						if op.with_id and op.with_id ~= "" then
+							table.insert(args, "--with=" .. op.with_id)
+							table.insert(args, "--")
+							table.insert(args, op.id or "")
+						else
+							if op.status and op.status ~= "" then table.insert(args, "--status=" .. op.status) end
+							table.insert(args, "--")
+							table.insert(args, op.id or "")
+							table.insert(args, op.title or "")
+						end
 					else
 						table.insert(args, "--")
 						table.insert(args, op.id or "")
@@ -916,6 +942,30 @@ local function perform(root: string, request: Request, finish: Finish)
 						end
 						local err = check_record_op("decision", matched, op.expected_title, expect_archived, op.expected_status)
 						if err then finish(err, "stale-task"); return end
+						if op.kind == "supersede" then
+							if matched and string.lower(matched.status) == "superseded" then
+								finish("This decision is already superseded. Refresh and try again.", "stale-task")
+								return
+							end
+							if op.with_id and op.with_id ~= "" then
+								local with_lower = string.lower(op.with_id)
+								if with_lower == target then
+									finish("Choose a different decision as the replacement.")
+									return
+								end
+								local found_with = false
+								for _, entry in list do
+									if string.lower(entry.id) == with_lower then found_with = true; break end
+								end
+								if not found_with then
+									finish("Replacement decision " .. op.with_id .. " was not found among active decisions. Refresh and try again.", "stale-task")
+									return
+								end
+							elseif not op.title or data.trim(op.title) == "" then
+								finish("Enter a title for the replacement decision.")
+								return
+							end
+						end
 						run_decision_cmd()
 					end)
 				end

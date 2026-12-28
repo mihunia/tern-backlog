@@ -9,6 +9,7 @@ local session = require("./backlog-session")
 local milestones = require("./backlog-milestone")
 local flow = require("./backlog-flow")
 local markdown = require("./backlog-markdown")
+local paths = require("./backlog-path")
 local calendar = require("./backlog-calendar")
 
 type Task = data.Task
@@ -54,6 +55,10 @@ export type ViewState = {
 	config_entries: { data.ConfigEntry }?,
 	config_loading: boolean,
 	config_error: string?,
+	config_confirm: { key: string, value: string }?,
+	config_draft: { key: string, draft: input.Draft }?,
+	config_saving: boolean,
+	config_save_error: string?,
 	doctor_output: string?,
 	doctor_ok: boolean?,
 	doctor_loading: boolean,
@@ -77,9 +82,12 @@ export type ViewState = {
 	tasks_view: "list" | "board" | "flow" | "calendar",
 	calendar_year: number,
 	calendar_month: number,
+	calendar_scale: "month" | "week",
+	calendar_anchor_date: string,
 	calendar_field: calendar.DateField,
 	calendar_expanded_days: { [string]: boolean },
 	calendar_undated_open: boolean,
+	shortcuts_open: boolean,
 	list_scope: "active" | "completed" | "archived",
 	completed_tasks: { Task }?,
 	archived_tasks: { Task }?,
@@ -449,9 +457,19 @@ local function task_detail_properties(task: Details, milestone_labels: { [string
 		},
 	}
 	if (task.reporter and data.trim(task.reporter) ~= "") or (task.parentTaskId and data.trim(task.parentTaskId) ~= "") then
+		local parent_id = data.trim(task.parentTaskId or "")
+		local parent_node: Node = if parent_id ~= ""
+			then ui.node("row", { key = "parent-task", role = "backlog-detail-property", gap = "sm", align = "center" }, {
+				ui.node("text", { key = "label", role = "backlog-detail-prop-label", spans = { ui.span("Parent task", "muted") } }),
+				ui.button("↳ " .. parent_id, {
+					key = "open-parent", size = "sm", variant = "quiet", role = "backlog-dep-chip",
+					actions = { click = "open-task=" .. parent_id },
+				}),
+			})
+			else detail_property("Parent task", "", "None")
 		table.insert(rows, {
 			detail_property("Reporter", task.reporter or "", "None"),
-			detail_property("Parent task", task.parentTaskId or "", "None"),
+			parent_node,
 		})
 	end
 	local properties: { Node } = {
@@ -810,13 +828,45 @@ local function questions_section(state: ViewState, detail: DetailView, task: Det
 	return ui.node("col", { key = "questions", role = "backlog-detail-section", gap = "sm" }, section_children)
 end
 
+local function subtask_links_section(entries: { any }?): Node?
+	if not entries or #entries == 0 then
+		return nil
+	end
+	local chips: { Node } = {}
+	for i, entry in entries do
+		local id: string? = nil
+		local label = ""
+		if type(entry) == "string" then
+			local trimmed = data.trim(entry)
+			if trimmed ~= "" then
+				id = trimmed
+				label = trimmed
+			end
+		elseif type(entry) == "table" and type(entry.id) == "string" then
+			id = entry.id
+			label = entry.id .. (if type(entry.title) == "string" and entry.title ~= "" then " · " .. entry.title else "")
+		end
+		if id then
+			table.insert(chips, ui.button("↳ " .. label, {
+				key = "sub-" .. tostring(i) .. "-" .. id,
+				size = "sm", variant = "quiet", role = "backlog-dep-chip",
+				actions = { click = "open-task=" .. id },
+			}))
+		end
+	end
+	if #chips == 0 then
+		return nil
+	end
+	return detail_section("subtasks", "Subtasks", { ui.node("row", { key = "chips", gap = "xs", wrap = true }, chips) })
+end
+
 		append_section(body, records_section("References", task.references))
 		append_section(body, cross_link_section("documentation", "Documentation", task.documentation, "doc-", "open-doc"))
 		append_section(body, cross_link_section("decisions", "Decisions", task.decisions, "decision-", "open-decision"))
 		append_section(body, records_section("Resolved decisions", task.resolvedDecisions))
 		append_section(body, records_section("Decision notices", task.decisionNotices))
 		append_section(body, records_section("Modified files", task.modifiedFiles))
-		append_section(body, records_section("Subtasks", task.subtasks))
+		append_section(body, subtask_links_section(task.subtasks))
 		append_section(body, text_section("Implementation plan", task.implementationPlan))
 		append_section(body, text_section("Implementation notes", task.implementationNotes))
 		append_section(body, records_section("Comments", task.comments))
@@ -927,7 +977,37 @@ local function task_key(id: string): string
 	return "task-" .. string.gsub(id, "%.", "_")
 end
 
-local function build_card_body(state: ViewState, task: Task, show_status: boolean, show_milestone: boolean): (Node, string)
+local function build_subtask_stats(state: ViewState): { [string]: { total: number, done: number } }
+	local stats: { [string]: { total: number, done: number } } = {}
+	local seen: { [string]: boolean } = {}
+	local function scan(list: { Task }?)
+		if not list then return end
+		for _, t in list do
+			if not seen[t.id] then
+				seen[t.id] = true
+				local parent = data.trim(t.parentTaskId or "")
+				if parent ~= "" then
+					local pk = string.lower(parent)
+					local entry = stats[pk]
+					if not entry then
+						entry = { total = 0, done = 0 }
+						stats[pk] = entry
+					end
+					entry.total += 1
+					if status_tone(t.status) == "success" then
+						entry.done += 1
+					end
+				end
+			end
+		end
+	end
+	scan(state.all_tasks)
+	scan(state.completed_tasks)
+	scan(state.archived_tasks)
+	return stats
+end
+
+local function build_card_body(state: ViewState, task: Task, show_status: boolean, show_milestone: boolean, sub_stats_opt: { [string]: { total: number, done: number } }?): (Node, string)
 	local tooltip_parts = { task.id }
 	local top_left: { Node } = {}
 	local top_right: { Node } = {}
@@ -963,6 +1043,16 @@ local function build_card_body(state: ViewState, task: Task, show_status: boolea
 	if task.isReady == false and show_not_ready(task) then
 		table.insert(tooltip_parts, "Not ready")
 		table.insert(chips, ui.badge("Not ready", "warning"))
+	end
+	local parent_id = data.trim(task.parentTaskId or "")
+	if parent_id ~= "" then
+		table.insert(tooltip_parts, "Subtask of " .. parent_id)
+		table.insert(chips, ui.node("badge", {
+			key = "parent",
+			text = "↳ " .. parent_id,
+			tone = "neutral",
+			role = "backlog-parent-badge",
+		}))
 	end
 	if task.type and data.trim(task.type) ~= "" then
 		table.insert(tooltip_parts, task.type)
@@ -1000,10 +1090,16 @@ local function build_card_body(state: ViewState, task: Task, show_status: boolea
 		table.insert(tooltip_parts, tostring(criteria_done) .. "/" .. tostring(criteria) .. " accepted")
 	end
 
+	local sub_stats = sub_stats_opt or build_subtask_stats(state)
+	local sub = sub_stats[string.lower(task.id)]
+	local has_subtasks = sub ~= nil and sub.total > 0
+	if has_subtasks and sub then
+		table.insert(tooltip_parts, tostring(sub.done) .. "/" .. tostring(sub.total) .. " subtasks")
+	end
 	local has_feedback = open_q > 0 or task.needsFeedback == true
 	local has_ac = criteria ~= nil and criteria > 0 and criteria_done ~= nil
-	local milestone_in_meta = show_milestone and milestone ~= nil and milestone ~= "" and not has_feedback and not has_ac
-	local milestone_below_meta = show_milestone and milestone ~= nil and milestone ~= "" and (has_feedback or has_ac)
+	local milestone_in_meta = show_milestone and milestone ~= nil and milestone ~= "" and not has_feedback and not has_ac and not has_subtasks
+	local milestone_below_meta = show_milestone and milestone ~= nil and milestone ~= "" and (has_feedback or has_ac or has_subtasks)
 
 	if milestone_in_meta and milestone then
 		table.insert(top_right, ui.node("text", {
@@ -1025,6 +1121,17 @@ local function build_card_body(state: ViewState, task: Task, show_status: boolea
 			variant = "quiet",
 			title = q_tip,
 			aria = q_tip,
+		}))
+	end
+	if has_subtasks and sub then
+		local all_sub = sub.done >= sub.total
+		local sub_tip = tostring(sub.done) .. "/" .. tostring(sub.total) .. " subtasks done"
+		table.insert(top_right, ui.node("text", {
+			key = "subtasks",
+			role = "backlog-card-ac",
+			spans = { ui.span("↳ " .. tostring(sub.done) .. "/" .. tostring(sub.total), if all_sub then "success" else "muted") },
+			title = sub_tip,
+			aria = sub_tip,
 		}))
 	end
 	if has_ac and criteria and criteria_done then
@@ -1115,8 +1222,8 @@ local function build_card_body(state: ViewState, task: Task, show_status: boolea
 	return ui.node("col", { key = "card", role = "backlog-card-body", gap = "xs", align = "stretch", min = { w = 0 } }, card_children), table.concat(tooltip_parts, " · ")
 end
 
-local function task_item(state: ViewState, task: Task, show_status: boolean, drop: string?): Node
-	local card_body, summary = build_card_body(state, task, show_status, true)
+local function task_item(state: ViewState, task: Task, show_status: boolean, drop: string?, sub_stats: { [string]: { total: number, done: number } }): Node
+	local card_body, summary = build_card_body(state, task, show_status, true, sub_stats)
 	return ui.node("item", {
 		key = task_key(task.id),
 		label = task.title,
@@ -1127,12 +1234,12 @@ local function task_item(state: ViewState, task: Task, show_status: boolean, dro
 	})
 end
 
-local function column_view(state: ViewState, deps: Deps, column: Column, index: number, active: boolean, compact: boolean): Node
+local function column_view(state: ViewState, deps: Deps, column: Column, index: number, active: boolean, compact: boolean, sub_stats: { [string]: { total: number, done: number } }): Node
 	local items = {}
 	local editable = deps.can_write(state) and not column.unknown
 	local drop = if editable then "move-task" else nil
 	for _, task in column.tasks do
-		table.insert(items, task_item(state, task, column.unknown == true, drop))
+		table.insert(items, task_item(state, task, column.unknown == true, drop, sub_stats))
 	end
 	local key = "column-" .. tostring(index)
 	local path = "main.columns." .. key .. ".tasks."
@@ -1266,8 +1373,37 @@ local function sidebar(state: ViewState): Node
 end
 
 local function toolbar(state: ViewState, deps: Deps): Node
+	local title_row_children: { Node } = {}
+	local ws_projects = state.workspace_projects or {}
+	local switchable: { data.WorkspaceProject } = {}
+	for _, proj in ws_projects do
+		if type(proj.path) == "string" and paths.is_absolute(proj.path) then
+			table.insert(switchable, proj)
+		end
+	end
+	if #switchable >= 2 then
+		local pills: { Node } = {}
+		for i, proj in switchable do
+			local p_path = proj.path :: string
+			local is_cur = state.root ~= nil and paths.same_path(p_path, state.root)
+			table.insert(pills, ui.button(proj.name or proj.key, {
+				key = "ws-" .. tostring(i),
+				size = "sm",
+				variant = if is_cur then "primary" else "quiet",
+				title = p_path,
+				actions = { click = if is_cur then "" else "switch-project=" .. p_path },
+				disabled = is_cur,
+			}))
+		end
+		table.insert(title_row_children, ui.node("row", {
+			key = "ws-switcher", role = "backlog-ws-switcher",
+			gap = "xs", align = "center", wrap = true,
+		}, pills))
+	else
+		table.insert(title_row_children, ui.node("text", { role = "backlog-project-title", spans = { ui.span(state.name or "Backlog Board", "strong") } }))
+	end
 	local identity: { Node } = {
-		ui.node("text", { role = "backlog-project-title", spans = { ui.span(state.name or "Backlog Board", "strong") } }),
+		ui.node("row", { key = "title-row", gap = "sm", align = "center", wrap = true }, title_row_children),
 	}
 	local path = state.root or state.directory
 	if path then
@@ -1360,6 +1496,12 @@ local function toolbar(state: ViewState, deps: Deps): Node
 		local detail = state.detail
 		table.insert(controls, if detail then action_button("Refresh task", "retry-detail", "r", not detail.data and not detail.error, "refresh")
 			else action_button("Refresh", "refresh", "r", state.loading or state.refreshing, "refresh"))
+		table.insert(controls, ui.button("?", {
+			key = "shortcuts-help", size = "sm", variant = "quiet",
+			role = "backlog-help-button",
+			title = "Keyboard shortcuts (?)", aria = "Keyboard shortcuts",
+			actions = { click = "toggle-shortcuts" },
+		}))
 		if not detail and state.updated then
 			if state.mode == "milestones" then
 				table.insert(controls, ui.button("New milestone", {
@@ -1429,6 +1571,117 @@ local function filter_select(state: ViewState, key: string, label: string, optio
 			active = state.filter_select_active[key] or current,
 		}),
 	})
+end
+
+local function me_assignee(state: ViewState): string?
+	if state.config_entries then
+		for _, entry in state.config_entries do
+			if entry.key == "defaultAssignee" then
+				local cleaned = string.gsub(entry.value, "[%[%]]", "")
+				local first = string.match(cleaned, "^%s*([^,]+)")
+				if first then
+					local trimmed = data.trim(first)
+					if trimmed ~= "" then
+						return trimmed
+					end
+				end
+			end
+		end
+	end
+	local seen: { [string]: boolean } = {}
+	local unique: string? = nil
+	local count = 0
+	for _, task in state.all_tasks do
+		for _, a in task.assignees or {} do
+			local trimmed = data.trim(a)
+			local key = string.lower(trimmed)
+			if trimmed ~= "" and not seen[key] then
+				seen[key] = true
+				unique = trimmed
+				count += 1
+				if count > 1 then
+					return nil
+				end
+			end
+		end
+	end
+	return if count == 1 then unique else nil
+end
+
+local function quick_filter_bar(state: ViewState): Node?
+	if state.tasks_view == "list" and state.list_scope ~= "active" then
+		return nil
+	end
+	local today = os.date("%Y-%m-%d") :: string
+	local waiting_n, overdue_n, blocked_n = 0, 0, 0
+	for _, task in state.all_tasks do
+		if (task.openQuestionCount or 0) > 0 or task.needsFeedback == true then
+			waiting_n += 1
+		end
+		if task.isBlocked == true then
+			blocked_n += 1
+		end
+		local due = calendar.extract_date(task.dueDate)
+		if due and calendar.is_overdue(due, today, status_tone(task.status) == "success") then
+			overdue_n += 1
+		end
+	end
+	local pills: { Node } = {}
+	if waiting_n > 0 or state.filters.waiting_only then
+		local label = if waiting_n == 1 then "1 waiting for you"
+			elseif waiting_n > 1 then tostring(waiting_n) .. " waiting for you"
+			else "Waiting for you"
+		table.insert(pills, ui.button(label, {
+			key = "qf-waiting",
+			icon = "message",
+			size = "sm",
+			variant = if state.filters.waiting_only then "primary" else "default",
+			role = if state.filters.waiting_only then "backlog-qf-waiting-active" else "backlog-qf-waiting",
+			actions = { click = "toggle-waiting-filter" },
+		}))
+	end
+	if overdue_n > 0 or state.filters.overdue_only then
+		local label = if overdue_n > 0 then "Overdue (" .. tostring(overdue_n) .. ")" else "Overdue"
+		table.insert(pills, ui.button(label, {
+			key = "qf-overdue",
+			icon = "warning",
+			size = "sm",
+			variant = if state.filters.overdue_only then "primary" else "default",
+			role = if state.filters.overdue_only then "backlog-qf-overdue-active" else "backlog-qf-overdue",
+			actions = { click = "toggle-overdue-filter" },
+		}))
+	end
+	if blocked_n > 0 or state.filters.blocked_only then
+		local label = if blocked_n > 0 then "Blocked (" .. tostring(blocked_n) .. ")" else "Blocked"
+		table.insert(pills, ui.button(label, {
+			key = "qf-blocked",
+			size = "sm",
+			variant = if state.filters.blocked_only then "primary" else "default",
+			role = if state.filters.blocked_only then "backlog-qf-blocked-active" else "backlog-qf-blocked",
+			actions = { click = "toggle-blocked-filter" },
+		}))
+	end
+	local me = me_assignee(state)
+	if me then
+		local active = string.lower(state.filters.assignee) == string.lower(me)
+		table.insert(pills, ui.button("Mine (" .. me .. ")", {
+			key = "qf-mine",
+			icon = "user",
+			size = "sm",
+			variant = if active then "primary" else "default",
+			actions = { click = "toggle-mine-filter=" .. me },
+		}))
+	end
+	if #pills == 0 then
+		return nil
+	end
+	return ui.node("row", {
+		key = "quick-filters",
+		role = "backlog-quick-filters",
+		gap = "xs",
+		wrap = true,
+		align = "center",
+	}, pills)
 end
 
 local function filter_controls(state: ViewState): { Node }
@@ -1518,6 +1771,10 @@ local function filter_controls(state: ViewState): { Node }
 		ui.node("row", { key = "left", gap = "sm", align = "center", wrap = true }, left),
 		ui.node("row", { key = "right", role = "backlog-filter-right", gap = "sm", align = "center", grow = 1, min = { w = "24ch" } }, right),
 	}))
+	local qf = quick_filter_bar(state)
+	if qf then
+		table.insert(nodes, qf)
+	end
 	if state.filters_open then
 		local opts = state.filter_options
 		table.insert(nodes, ui.node("row", {
@@ -1535,24 +1792,45 @@ local function filter_controls(state: ViewState): { Node }
 	return nodes
 end
 
-local function list_task_row(state: ViewState, task: Task): Node
+local function list_task_row(state: ViewState, task: Task, sub_stats: { [string]: { total: number, done: number } }, depth: number): Node
+	local indented = depth > 0
 	local glyph = status_glyph(task.status, false)
 	local glyph_role = "backlog-column-glyph-" .. status_tone(task.status)
-	local children: { Node } = {
-		priority_icon(task.priority),
-		ui.node("text", {
-			key = "id", role = "backlog-list-id",
-			spans = { ui.span(task.id, "mono muted") },
-		}),
-		ui.node("text", {
-			key = "glyph", role = glyph_role,
-			spans = { glyph },
-		}),
-		ui.node("text", {
-			key = "title", role = "backlog-list-title",
-			spans = { task.title }, grow = 1, truncate = "end",
-		}),
-	}
+	local children: { Node } = {}
+	if indented then
+		table.insert(children, ui.node("text", {
+			key = "sub-arrow", role = "backlog-list-sub-arrow",
+			spans = { ui.span("↳", "muted") },
+		}))
+	end
+	table.insert(children, priority_icon(task.priority))
+	table.insert(children, ui.node("text", {
+		key = "id", role = "backlog-list-id",
+		spans = { ui.span(task.id, "mono muted") },
+	}))
+	table.insert(children, ui.node("text", {
+		key = "glyph", role = glyph_role,
+		spans = { glyph },
+	}))
+	table.insert(children, ui.node("text", {
+		key = "title", role = "backlog-list-title",
+		spans = { task.title }, grow = 1, truncate = "end",
+	}))
+	local parent_id = data.trim(task.parentTaskId or "")
+	if not indented and parent_id ~= "" then
+		table.insert(children, ui.node("badge", {
+			key = "parent", text = "↳ " .. parent_id, tone = "neutral", role = "backlog-parent-badge",
+		}))
+	end
+	local sub = sub_stats[string.lower(task.id)]
+	if sub and sub.total > 0 then
+		local all_sub = sub.done >= sub.total
+		table.insert(children, ui.node("badge", {
+			key = "subtasks",
+			text = "↳ " .. tostring(sub.done) .. "/" .. tostring(sub.total),
+			tone = if all_sub then "success" else "neutral",
+		}))
+	end
 	if task.type and data.trim(task.type) ~= "" then
 		table.insert(children, type_badge(task.type))
 	end
@@ -1566,16 +1844,63 @@ local function list_task_row(state: ViewState, task: Task): Node
 			spans = { ui.span(date_text, "muted") },
 		}))
 	end
+	local clamped_depth = math.min(depth, 3)
+	local row_role = if clamped_depth == 0 then "backlog-list-row"
+		elseif clamped_depth == 1 then "backlog-list-row-subtask"
+		else "backlog-list-row-subtask-" .. tostring(clamped_depth)
 	return ui.node("item", {
 		key = task_key(task.id),
 		label = task.title,
 		title = task.id .. " · " .. task.status .. " · " .. task.title,
 	}, {
-		ui.node("row", { key = "row", role = "backlog-list-row", gap = "sm", align = "center" }, children),
+		ui.node("row", {
+			key = "row",
+			role = row_role,
+			gap = "sm", align = "center",
+		}, children),
 	})
 end
 
+local function ordered_list_items(state: ViewState, tasks: { Task }, sub_stats: { [string]: { total: number, done: number } }): { Node }
+	local present: { [string]: boolean } = {}
+	local children_by_parent: { [string]: { Task } } = {}
+	for _, t in tasks do
+		present[string.lower(t.id)] = true
+	end
+	for _, t in tasks do
+		local parent = data.trim(t.parentTaskId or "")
+		local pk = string.lower(parent)
+		if parent ~= "" and present[pk] then
+			if not children_by_parent[pk] then children_by_parent[pk] = {} end
+			table.insert(children_by_parent[pk], t)
+		end
+	end
+	local items: { Node } = {}
+	local emitted: { [string]: boolean } = {}
+	local function emit_tree(t: Task, depth: number)
+		local lk = string.lower(t.id)
+		if emitted[lk] then return end
+		emitted[lk] = true
+		table.insert(items, list_task_row(state, t, sub_stats, depth))
+		for _, child in children_by_parent[lk] or {} do
+			emit_tree(child, depth + 1)
+		end
+	end
+	for _, t in tasks do
+		local parent = data.trim(t.parentTaskId or "")
+		local pk = string.lower(parent)
+		if parent == "" or not present[pk] then
+			emit_tree(t, 0)
+		end
+	end
+	for _, t in tasks do
+		emit_tree(t, 1)
+	end
+	return items
+end
+
 local function list_content(state: ViewState): { Node }
+	local sub_stats = build_subtask_stats(state)
 	local out: { Node } = {
 		ui.node("row", { key = "list-scope", role = "backlog-list-scope", gap = "xs", align = "center" }, {
 			ui.button("Active", {
@@ -1611,12 +1936,8 @@ local function list_content(state: ViewState): { Node }
 					spans = { ui.span("No " .. state.list_scope .. " tasks", "muted") },
 				}))
 			else
-				local items: { Node } = {}
-				for _, task in visible do
-					table.insert(items, list_task_row(state, task))
-				end
 				table.insert(body, ui.node("col", { key = "scope-group", role = "backlog-list-group", gap = "xs" }, {
-					ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, items),
+					ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, visible, sub_stats)),
 				}))
 			end
 		end
@@ -1641,11 +1962,7 @@ local function list_content(state: ViewState): { Node }
 					}),
 				}
 				if not collapsed then
-					local items: { Node } = {}
-					for _, task in column.tasks do
-						table.insert(items, list_task_row(state, task))
-					end
-					table.insert(group_children, ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, items))
+					table.insert(group_children, ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, column.tasks, sub_stats)))
 				end
 				table.insert(body, ui.node("col", { key = column.key, role = "backlog-list-group", gap = "xs" }, group_children))
 			end
@@ -1819,20 +2136,64 @@ local function flow_content(state: ViewState): { Node }
 end
 
 local CALENDAR_VISIBLE_LIMIT = 3
+local CALENDAR_WEEK_VISIBLE_LIMIT = 12
 
-local function calendar_task_chip(task: Task, date_str: string, today: string, check_overdue: boolean, show_id: boolean): Node
+local function calendar_task_chip(task: Task, date_str: string, today: string, check_overdue: boolean, show_id: boolean, rich: boolean?): Node
 	local tone = status_tone(task.status)
 	local is_done = tone == "success"
 	local overdue = check_overdue and calendar.is_overdue(date_str, today, is_done)
 	local glyph = status_glyph(task.status, false)
 	local glyph_role = "backlog-column-glyph-" .. (if overdue then "error" else tone)
-	local role = if overdue
+	local role = if rich
+		then (if overdue then "backlog-cal-task-overdue-rich" elseif is_done then "backlog-cal-task-done-rich" else "backlog-cal-task-rich")
+		elseif overdue
 		then "backlog-cal-task-overdue"
 		elseif is_done
 		then "backlog-cal-task-done"
 		else "backlog-cal-task"
 	local prio = string.lower(task.priority or "")
 	local tip = task.id .. " · " .. task.status .. (if prio ~= "" then " · " .. prio else "") .. " · " .. task.title .. (if overdue then " (overdue)" else "")
+	if rich then
+		local top: { Node } = {}
+		if prio == "high" or prio == "medium" then
+			table.insert(top, ui.node("text", {
+				key = "prio",
+				role = "backlog-cal-prio-" .. prio,
+				spans = { " " },
+			}))
+		end
+		table.insert(top, ui.node("text", { key = "g", role = glyph_role, spans = { glyph } }))
+		table.insert(top, ui.node("text", {
+			key = "id", role = "backlog-cal-task-id",
+			spans = { ui.span(task.id, "mono muted") },
+		}))
+		local meta_parts: { string } = {}
+		if task.status ~= "" then table.insert(meta_parts, task.status) end
+		if task.assignees and #task.assignees > 0 then table.insert(meta_parts, task.assignees[1]) end
+		local col_children: { Node } = {
+			ui.node("row", { key = "top", gap = "xs", align = "center", min = { w = 0 } }, top),
+			ui.node("text", {
+				key = "t", role = if is_done then "backlog-cal-task-title-done" else "backlog-cal-task-title",
+				spans = { task.title },
+			}),
+		}
+		if #meta_parts > 0 then
+			table.insert(col_children, ui.node("text", {
+				key = "meta", role = "backlog-cal-task-meta",
+				spans = { ui.span(table.concat(meta_parts, " · "), "muted") },
+				truncate = "end",
+			}))
+		end
+		return ui.node("col", {
+			key = "ct-" .. task_key(task.id),
+			role = role,
+			gap = "xs",
+			align = "stretch",
+			min = { w = 0 },
+			title = tip,
+			actions = { click = "open-task=" .. task.id },
+		}, col_children)
+	end
 	local row_children: { Node } = {}
 	if prio == "high" or prio == "medium" then
 		table.insert(row_children, ui.node("text", {
@@ -1899,23 +2260,38 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 			end
 		end
 	end
-	local grid = calendar.build_month(
-		state.calendar_year,
-		state.calendar_month,
-		today,
-		visible_tasks,
-		calendar_milestones_for_filter(state),
-		state.calendar_field
-	)
+	local is_week = state.calendar_scale == "week"
+	local grid = if is_week
+		then calendar.build_week(
+			state.calendar_anchor_date,
+			today,
+			visible_tasks,
+			calendar_milestones_for_filter(state),
+			state.calendar_field
+		)
+		else calendar.build_month(
+			state.calendar_year,
+			state.calendar_month,
+			today,
+			visible_tasks,
+			calendar_milestones_for_filter(state),
+			state.calendar_field
+		)
+	local period_word = if is_week then "this week" else "this month"
 	local count_label = if state.calendar_field == "due"
-		then tostring(grid.dated_count) .. " due this month"
-		else tostring(grid.dated_count) .. " updated this month"
-	local count_spans: { any } = {}
+		then tostring(grid.dated_count) .. " due " .. period_word
+		else tostring(grid.dated_count) .. " updated " .. period_word
+	local count_children: { Node } = {}
 	if overdue_count > 0 then
-		table.insert(count_spans, ui.span(tostring(overdue_count) .. " overdue", "error"))
-		table.insert(count_spans, ui.span(" · ", "muted"))
+		table.insert(count_children, ui.button(tostring(overdue_count) .. " overdue", {
+			key = "cal-overdue-link", size = "sm", variant = "quiet",
+			role = "backlog-cal-overdue-link",
+			title = "View all overdue tasks in List view",
+			actions = { click = "cal-jump-overdue" },
+		}))
+		table.insert(count_children, ui.node("text", { key = "sep", role = "backlog-form-meta", spans = { ui.span("·", "muted") } }))
 	end
-	table.insert(count_spans, ui.span(count_label, "muted"))
+	table.insert(count_children, ui.node("text", { key = "cnt", role = "backlog-form-meta", spans = { ui.span(count_label, "muted") } }))
 
 	local subbar = ui.node("row", {
 		key = "cal-bar", role = "backlog-cal-bar",
@@ -1924,16 +2300,18 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 		ui.node("row", { key = "nav", gap = "xs", align = "center" }, {
 			ui.button("‹", {
 				key = "cal-prev", size = "sm", variant = "quiet",
-				title = "Previous month", aria = "Previous month",
+				title = if is_week then "Previous week" else "Previous month",
+				aria = if is_week then "Previous week" else "Previous month",
 				actions = { click = "cal-prev" },
 			}),
 			ui.node("text", {
-				key = "month-label", role = "backlog-cal-month",
+				key = "month-label", role = if is_week then "backlog-cal-week-label" else "backlog-cal-month",
 				spans = { ui.span(grid.label, "strong") },
 			}),
 			ui.button("›", {
 				key = "cal-next", size = "sm", variant = "quiet",
-				title = "Next month", aria = "Next month",
+				title = if is_week then "Next week" else "Next month",
+				aria = if is_week then "Next week" else "Next month",
 				actions = { click = "cal-next" },
 			}),
 			ui.button("Today", {
@@ -1942,9 +2320,18 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 			}),
 		}),
 		ui.node("row", { key = "right", gap = "sm", align = "center", wrap = true }, {
-			ui.node("text", {
-				key = "cal-count", role = "backlog-form-meta",
-				spans = count_spans,
+			ui.node("row", { key = "cal-count", gap = "xs", align = "center" }, count_children),
+			ui.node("row", { key = "cal-scale", role = "backlog-view-switch", gap = "xs", align = "center" }, {
+				ui.button("Month", {
+					key = "cal-scale-month", size = "sm",
+					variant = if not is_week then "default" else "quiet",
+					actions = { click = "cal-scale-month" },
+				}),
+				ui.button("Week", {
+					key = "cal-scale-week", size = "sm",
+					variant = if is_week then "default" else "quiet",
+					actions = { click = "cal-scale-week" },
+				}),
 			}),
 			ui.node("row", { key = "cal-field", role = "backlog-view-switch", gap = "xs", align = "center" }, {
 				ui.button("Due", {
@@ -2022,9 +2409,10 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 				}))
 			end
 			local expanded = state.calendar_expanded_days[day.date] == true
-			local shown_count = if expanded then #day.tasks else math.min(#day.tasks, CALENDAR_VISIBLE_LIMIT)
+			local vis_limit = if is_week then CALENDAR_WEEK_VISIBLE_LIMIT else CALENDAR_VISIBLE_LIMIT
+			local shown_count = if expanded then #day.tasks else math.min(#day.tasks, vis_limit)
 			for i = 1, shown_count do
-				table.insert(items, calendar_task_chip(day.tasks[i], day.date, today, check_overdue, false))
+				table.insert(items, calendar_task_chip(day.tasks[i], day.date, today, check_overdue, is_week, is_week))
 			end
 			local remaining = #day.tasks - shown_count
 			if remaining > 0 then
@@ -2033,7 +2421,7 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 					role = "backlog-cal-more",
 					actions = { click = "cal-toggle-day=" .. day.date },
 				}))
-			elseif expanded and #day.tasks > CALENDAR_VISIBLE_LIMIT then
+			elseif expanded and #day.tasks > vis_limit then
 				table.insert(items, ui.button("Show less", {
 					key = "less", size = "sm", variant = "quiet",
 					role = "backlog-cal-more",
@@ -2042,7 +2430,7 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 			end
 			table.insert(cells, ui.node("col", {
 				key = "d-" .. day.date,
-				role = cell_role,
+				role = if is_week then (if day.is_today then "backlog-cal-week-cell-today" else "backlog-cal-week-cell") else cell_role,
 				gap = "xs",
 				align = "stretch",
 				min = { w = 0 },
@@ -2182,6 +2570,7 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 			if #g.tasks > 0 then table.insert(groups, g) end
 		end
 		local lane_nodes: { Node } = {}
+		local sub_stats = build_subtask_stats(state)
 		for _, group in groups do
 			local by_status: { [string]: { Task } } = {}
 			for _, task in group.tasks do
@@ -2196,7 +2585,7 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 				local ctasks = by_status[bucket_key] or {}
 				local cards: { Node } = {}
 				for _, task in ctasks do
-					local card_body, summary = build_card_body(state, task, col.unknown == true, false)
+					local card_body, summary = build_card_body(state, task, col.unknown == true, false, sub_stats)
 					table.insert(cards, ui.node("col", {
 						key = "lane-t-" .. task_key(task.id), role = "backlog-lane-card",
 						title = task.title .. "\n" .. summary,
@@ -2242,10 +2631,11 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 			active = tostring(state.column),
 		}))
 	end
+	local sub_stats = build_subtask_stats(state)
 	for index, column in state.columns do
 		local active = index == state.column
 		if active or not compact then
-			table.insert(columns, column_view(state, deps, column, index, active, compact))
+			table.insert(columns, column_view(state, deps, column, index, active, compact, sub_stats))
 		end
 	end
 	table.insert(rows, ui.node("row", { key = "columns", role = "backlog-columns", gap = "md", align = "stretch", grow = 1, basis = 0, min = { h = 0 } }, columns))
@@ -3023,10 +3413,63 @@ local function picker_view(picker: MovePicker): Node
 	})
 end
 
+local function shortcuts_modal(): Node
+	local rows: { { key: string, desc: string } } = {
+		{ key = "⌘K / Ctrl+K", desc = "Open global search across tasks, docs & decisions" },
+		{ key = "/", desc = "Focus search in Tasks/Milestones, or open global search" },
+		{ key = "N", desc = "Create new task, milestone, draft, doc, or decision" },
+		{ key = "E", desc = "Edit open task, doc, or decision detail" },
+		{ key = "M", desc = "Move selected task to another status (Board)" },
+		{ key = "R", desc = "Refresh current board or open detail view" },
+		{ key = "↑ ↓ ← →", desc = "Navigate cards and columns (Board)" },
+		{ key = "Shift + ↑↓", desc = "Reorder selected task within column (Board)" },
+		{ key = "⌘↵ / Ctrl+↵", desc = "Save / submit open form" },
+		{ key = "Escape", desc = "Close overlay, cancel edit, or go back" },
+		{ key = "?", desc = "Toggle this keyboard shortcuts sheet" },
+	}
+	local items: { Node } = {}
+	for i, item in rows do
+		table.insert(items, ui.node("row", {
+			key = "sc-" .. tostring(i),
+			role = "backlog-shortcuts-row",
+			gap = "md", align = "center", justify = "between",
+		}, {
+			ui.node("text", { key = "desc", spans = { item.desc }, grow = 1 }),
+			ui.node("text", { key = "k", role = "backlog-kbd", spans = { ui.span(item.key, "mono strong") } }),
+		}))
+	end
+	return ui.node("col", {
+		key = "shortcuts-overlay",
+		role = "backlog-shortcuts-overlay",
+	}, {
+		ui.node("col", {
+			key = "backdrop",
+			role = "backlog-shortcuts-backdrop",
+			actions = { click = "close-shortcuts" },
+		}, {}),
+		ui.node("col", {
+			key = "modal",
+			role = "backlog-shortcuts-modal",
+			aria = "Keyboard shortcuts",
+			gap = "sm",
+		}, {
+			ui.node("row", { key = "head", gap = "sm", align = "center", justify = "between" }, {
+				ui.node("text", { key = "title", role = "backlog-form-heading", spans = { ui.span("Keyboard shortcuts", "strong") } }),
+				ui.button("Close", {
+					key = "close", size = "sm", variant = "quiet", keys = { "escape" },
+					actions = { click = "close-shortcuts" },
+				}),
+			}),
+			ui.node("col", { key = "list", gap = "xs" }, items),
+		}),
+	})
+end
+
 return {
 	toolbar = toolbar,
 	sidebar = sidebar,
 	with_sidebar = with_sidebar,
+	shortcuts_modal = shortcuts_modal,
 	display_task_date = display_task_date,
 	record_text = record_text,
 	uses_detail_panel = uses_detail_panel,

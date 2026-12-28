@@ -1,0 +1,23 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && mkdir -p \"$TMP/repo-a\" \"$TMP/repo-b\" && (cd \"$TMP/repo-a\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init proj-a --defaults >/dev/null && backlog task create --status='To Do' -- 'Alpha task' >/dev/null && git add . && git commit -qm init) && (cd \"$TMP/repo-b\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init proj-b --defaults >/dev/null && backlog task create --status='To Do' -- 'Beta task' >/dev/null && git add . && git commit -qm init) && cd \"$TMP/repo-a\" && backlog workspace add \"$TMP/repo-b\" >/dev/null" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Alpha task"
+plugins expect "proj-b"
+zoom
+shot ws-header-a
+
+# Switch via Settings workspace card
+click "[data-id*='mode-settings']"
+plugins expect "Workspace projects"
+plugins expect "Active"
+plugins expect "1 task"
+shot ws-settings
+click "[data-id*='ws-switch-2']"
+plugins expect "Beta task"
+shot ws-switched-b
+
+# Switch back via header switcher
+click "[data-id*='ws-1']"
+plugins expect "Alpha task"

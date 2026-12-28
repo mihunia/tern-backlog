@@ -5,6 +5,7 @@ local writes = require("./backlog-write")
 local records = require("./backlog-records")
 local views = require("./backlog-view")
 local markdown = require("./backlog-markdown")
+local paths = require("./backlog-path")
 
 type Task = data.Task
 type Document = data.Document
@@ -24,6 +25,10 @@ export type SectionDetail = {
 	error: string?,
 	doc: DocumentDetails?,
 	decision: DecisionDetails?,
+	supersede_open: boolean?,
+	supersede_draft: any,
+	supersede_focused: boolean?,
+	supersede_error: string?,
 }
 
 local ui = tern.ui
@@ -537,6 +542,24 @@ local function kpi_card(key: string, label: string, value: number | string, tone
 	})
 end
 
+local function format_timing_days(metric: data.TimingMetric): string
+	if metric.count <= 0 then
+		return "—"
+	end
+	return string.format("%.1fd", metric.averageDays)
+end
+
+local function timing_kpi_card(key: string, label: string, metric: data.TimingMetric): Node
+	local sub = if metric.count > 0
+		then string.format("med %.1fd · p85 %.1fd · n=%d", metric.medianDays, metric.p85Days, metric.count)
+		else "No samples yet"
+	return ui.node("col", { key = "kpi-" .. key, role = "backlog-kpi-card", gap = "xs", grow = 1, basis = 0, min = { w = "14ch" } }, {
+		ui.node("text", { key = "lbl", role = "backlog-kpi-label", spans = { ui.span(label, "muted") } }),
+		ui.node("text", { key = "val", role = "backlog-kpi-value", spans = { ui.span(format_timing_days(metric), "strong") } }),
+		ui.node("text", { key = "sub", role = "backlog-form-meta", spans = { ui.span(sub, "muted mono") } }),
+	})
+end
+
 local function stat_link_rows(key: string, title: string, items: { any }, act: string, empty_label: string?): Node?
 	if #items == 0 and not empty_label then
 		return nil
@@ -621,9 +644,13 @@ local function overview_view(state: any, deps: views.Deps): Node
 			kpi_card("bugs", "Open bugs", s.openBugCount, if s.openBugCount > 0 then "warning" else nil),
 			kpi_card("overdue", "Overdue", s.overdueCount, if s.overdueCount > 0 then "warning" else nil),
 			kpi_card("due-soon", "Due soon", s.dueSoonCount),
-			kpi_card("wip-age", "WIP age (avg)", string.format("%.1fd", stats.timings.activeWipAge.averageDays)),
 			kpi_card("ac", "AC checked", tostring(math.floor(stats.rigor.acceptanceCriteria.percentage + 0.5)) .. "%"),
 			kpi_card("dod", "DoD checked", tostring(math.floor(stats.rigor.definitionOfDone.percentage + 0.5)) .. "%"),
+		}),
+		ui.node("row", { key = "kpis-timings", gap = "sm", wrap = true }, {
+			timing_kpi_card("cycle-time", "Cycle time (avg)", stats.timings.cycleTime),
+			timing_kpi_card("wip-age", "WIP age (avg)", stats.timings.activeWipAge),
+			timing_kpi_card("backlog-age", "Backlog age (avg)", stats.timings.backlogAge),
 		}),
 	}
 	if #stats.trends.weeklySeries > 0 then
@@ -971,17 +998,72 @@ local function section_detail_view(state: any, deps: views.Deps, detail: Section
 					else ui.node("text", { key = "v", spans = { ui.span("None", "muted") } }),
 			}),
 		}
-		if not dec.archived and string.lower(dec.status) == "proposed" then
-			table.insert(prop_rows, ui.node("row", { key = "p-actions", gap = "xs", wrap = true }, {
-				ui.button("Accept", {
+		if not dec.archived and string.lower(dec.status) ~= "superseded" then
+			local action_btns: { Node } = {}
+			if string.lower(dec.status) == "proposed" then
+				table.insert(action_btns, ui.button("Accept", {
 					key = "accept-detail", icon = "check", size = "sm", variant = "default", busy = pending,
 					actions = { click = "prompt-detail-decision-accept" }, disabled = not editable or pending,
-				}),
-				ui.button("Reject", {
+				}))
+				table.insert(action_btns, ui.button("Reject", {
 					key = "reject-detail", icon = "x", size = "sm", variant = "quiet", busy = pending,
 					actions = { click = "prompt-detail-decision-reject" }, disabled = not editable or pending,
+				}))
+			end
+			table.insert(action_btns, ui.button("Supersede", {
+				key = "supersede-detail", icon = "git-branch", size = "sm", variant = "default", busy = pending,
+				actions = { click = "open-supersede" }, disabled = not editable or pending,
+			}))
+			table.insert(prop_rows, ui.node("row", { key = "p-actions", gap = "xs", wrap = true }, action_btns))
+		end
+		if detail.supersede_open and not dec.archived and string.lower(dec.status) ~= "superseded" then
+			local sd_draft = detail.supersede_draft or { text = "", cursor = 0 }
+			local sup_items: { Node } = {
+				ui.node("text", { key = "sh", role = "backlog-form-section-title", spans = { ui.span("Supersede " .. dec.id, "muted") } }),
+			}
+			if detail.supersede_error then
+				table.insert(sup_items, ui.text(ui.span(detail.supersede_error, "warning")))
+			end
+			table.insert(sup_items, ui.node("row", { key = "new-sup-row", gap = "xs", align = "center" }, {
+				ui.node("input", {
+					key = "supersede-title-input",
+					text = sd_draft.text, cursor = sd_draft.cursor, anchor = sd_draft.anchor,
+					placeholder = "New replacement decision title…",
+					aria = "New replacement decision title",
+					disabled = not editable or pending,
+					grow = 1,
+					basis = 0,
+				}),
+				ui.button("Create & supersede", {
+					key = "submit-supersede-new", size = "sm", variant = "primary", busy = pending,
+					actions = { click = "submit-supersede-new" },
+					disabled = not editable or pending,
 				}),
 			}))
+			local existing_chips: { Node } = {}
+			for _, other in state.decisions or {} do
+				if other.id ~= dec.id and not other.archived and string.lower(other.status) ~= "superseded" then
+					local full_label = other.id .. " · " .. other.title
+					table.insert(existing_chips, ui.button(full_label, {
+						key = "sup-with-" .. other.id, size = "sm", variant = "default",
+						role = "backlog-supersede-chip",
+						title = full_label,
+						actions = { click = "supersede-with=" .. other.id },
+						disabled = not editable or pending,
+					}))
+				end
+			end
+			if #existing_chips > 0 then
+				table.insert(sup_items, ui.node("text", { key = "ex-lbl", role = "backlog-form-meta", spans = { ui.span("Or supersede with existing:", "muted") } }))
+				table.insert(sup_items, ui.node("row", { key = "ex-chips", role = "backlog-supersede-chips", gap = "xs", wrap = true }, existing_chips))
+			end
+			table.insert(sup_items, ui.node("row", { key = "sup-cancel-row", gap = "xs" }, {
+				ui.button("Cancel", {
+					key = "cancel-supersede", size = "sm", variant = "quiet",
+					actions = { click = "cancel-supersede" },
+				}),
+			}))
+			table.insert(rows, ui.node("col", { key = "supersede-panel", role = "backlog-detail-confirm", gap = "xs" }, sup_items))
 		end
 		local right_col: { Node } = {
 			ui.node("col", { key = "toc", gap = "xs" }, {
@@ -1198,23 +1280,65 @@ local function settings_view(state: any, deps: views.Deps): Node
 		local ws_rows: { Node } = {
 			ui.node("text", { key = "h", role = "backlog-form-section-title", spans = { ui.span("Workspace projects", "muted") } }),
 		}
-		for _, proj in ws do
-			table.insert(ws_rows, ui.node("row", { key = "ws-" .. proj.key, role = "backlog-table-item", gap = "sm", align = "center", justify = "between" }, {
-				ui.node("row", { key = "left", gap = "sm", align = "center" }, {
-					ui.node("text", { key = "k", spans = { ui.span(proj.key, "mono strong") } }),
-					ui.node("text", { key = "p", spans = { ui.span(proj.path or "", "muted mono") } }),
+		local cur_root = if type(state.root) == "string" then state.root else nil
+		for i, proj in ws do
+			local p_path = if type(proj.path) == "string" then proj.path else ""
+			local is_current = cur_root ~= nil and p_path ~= "" and paths.same_path(p_path, cur_root)
+			local can_switch = p_path ~= "" and not is_current and paths.is_absolute(p_path)
+			local n_tasks = proj.taskCount or 0
+			local right_children: { Node } = {
+				ui.badge(tostring(n_tasks) .. (if n_tasks == 1 then " task" else " tasks"), "neutral"),
+			}
+			if is_current then
+				table.insert(right_children, ui.badge("Active", "accent"))
+			elseif can_switch then
+				table.insert(right_children, ui.button("Switch", {
+					key = "ws-switch-" .. tostring(i), size = "sm", variant = "default",
+					actions = { click = "switch-project=" .. (proj.path :: string) },
+				}))
+			end
+			table.insert(ws_rows, ui.node("row", {
+				key = "ws-" .. proj.key,
+				role = if is_current then "backlog-table-item-active" else "backlog-table-item",
+				gap = "sm", align = "center", justify = "between",
+			}, {
+				ui.node("row", { key = "left", gap = "sm", align = "center", wrap = true }, {
+					ui.node("text", { key = "k", spans = { ui.span(proj.name or proj.key, "strong") } }),
+					if proj.name and proj.name ~= proj.key then ui.node("text", { key = "id", spans = { ui.span(proj.key, "mono muted") } }) else nil,
+					ui.node("text", { key = "p", spans = { ui.span(proj.path or "", "muted mono") }, truncate = "middle" }),
 				}),
-				ui.badge(tostring(proj.taskCount or 0) .. " tasks", "neutral"),
+				ui.node("row", { key = "right", gap = "xs", align = "center" }, right_children),
 			}))
 		end
 		table.insert(body, ui.node("col", { key = "workspace-card", role = "backlog-milestone-group", gap = "xs" }, ws_rows))
 	end
 
-	-- Read-only Config table
+	-- Editable Config table
 	local cfg: { data.ConfigEntry } = state.config_entries or {}
+	local cfg_saving = state.config_saving == true
 	local cfg_rows: { Node } = {
 		ui.node("text", { key = "h", role = "backlog-form-section-title", spans = { ui.span("Project configuration (backlog config list)", "muted") } }),
 	}
+	if state.config_save_error then
+		table.insert(cfg_rows, ui.text(ui.span(state.config_save_error, "warning")))
+	end
+	if state.config_confirm then
+		local cc = state.config_confirm
+		local display_val = if cc.value ~= "" then cc.value else "(empty)"
+		table.insert(cfg_rows, ui.node("row", { key = "cfg-confirm", role = "backlog-detail-confirm", gap = "sm", align = "center", justify = "between", wrap = true }, {
+			ui.text("Set " .. cc.key .. " to \"" .. display_val .. "\"?"),
+			ui.node("row", { key = "btns", gap = "xs" }, {
+				ui.button("Confirm", {
+					key = "confirm-config-set", size = "sm", variant = "primary", busy = cfg_saving,
+					actions = { click = "confirm-config-set" }, disabled = not editable or cfg_saving,
+				}),
+				ui.button("Cancel", {
+					key = "cancel-config-set", size = "sm", variant = "default",
+					actions = { click = "cancel-config-set" }, disabled = cfg_saving,
+				}),
+			}),
+		}))
+	end
 	if state.config_error then
 		table.insert(cfg_rows, ui.text(ui.span(state.config_error, "warning")))
 	elseif state.config_loading and #cfg == 0 then
@@ -1223,9 +1347,76 @@ local function settings_view(state: any, deps: views.Deps): Node
 		table.insert(cfg_rows, ui.text(ui.span("No configuration entries loaded.", "muted")))
 	else
 		for i, entry in cfg do
+			local spec = data.config_spec(entry.key)
+			local is_editing = state.config_draft ~= nil and state.config_draft.key == entry.key
+			local right_node: Node
+			if not spec then
+				right_node = ui.node("row", { key = "v", gap = "sm", align = "center", grow = 1 }, {
+					ui.node("text", { key = "val", spans = { ui.span(if entry.value ~= "" then entry.value else "(empty)", "mono muted") }, grow = 1 }),
+					ui.badge("read-only", "neutral"),
+				})
+			elseif is_editing then
+				local d = state.config_draft.draft
+				right_node = ui.node("row", { key = "edit", gap = "xs", align = "center", grow = 1 }, {
+					ui.node("input", {
+						key = "config-edit-input",
+						text = d.text, cursor = d.cursor, anchor = d.anchor,
+						placeholder = entry.key, aria = "Value for " .. entry.key,
+						disabled = not editable or cfg_saving,
+						grow = 1, basis = 0,
+					}),
+					ui.button("Apply", {
+						key = "submit-config-edit", size = "sm", variant = "primary",
+						actions = { click = "submit-config-edit" }, disabled = not editable or cfg_saving,
+					}),
+					ui.button("Cancel", {
+						key = "cancel-config-edit", size = "sm", variant = "quiet",
+						actions = { click = "cancel-config-edit" }, disabled = cfg_saving,
+					}),
+				})
+			elseif spec.kind == "bool" then
+				local is_on = string.lower(entry.value) == "true"
+				local is_off = string.lower(entry.value) == "false"
+				right_node = ui.node("row", { key = "bool", gap = "xs", align = "center", grow = 1 }, {
+					ui.button("true", {
+						key = "cfg-true-" .. entry.key, size = "sm",
+						variant = if is_on then "primary" else "quiet",
+						actions = { click = if is_on then "" else "prompt-config-set=" .. entry.key .. "|true" },
+						disabled = not editable or cfg_saving or is_on,
+					}),
+					ui.button("false", {
+						key = "cfg-false-" .. entry.key, size = "sm",
+						variant = if is_off then "primary" else "quiet",
+						actions = { click = if is_off then "" else "prompt-config-set=" .. entry.key .. "|false" },
+						disabled = not editable or cfg_saving or is_off,
+					}),
+					if not is_on and not is_off then ui.node("text", { key = "raw", spans = { ui.span(entry.value, "muted mono") } }) else nil,
+				})
+			elseif spec.kind == "status" and #(state.all_statuses or {}) > 0 then
+				local st_btns: { Node } = {}
+				for si, st in state.all_statuses do
+					local is_cur = string.lower(entry.value) == string.lower(st)
+					table.insert(st_btns, ui.button(st, {
+						key = "cfg-st-" .. tostring(si), size = "sm",
+						variant = if is_cur then "primary" else "quiet",
+						actions = { click = if is_cur then "" else "prompt-config-set=" .. entry.key .. "|" .. st },
+						disabled = not editable or cfg_saving or is_cur,
+					}))
+				end
+				right_node = ui.node("row", { key = "st", gap = "xs", align = "center", wrap = true, grow = 1 }, st_btns)
+			else
+				right_node = ui.node("row", { key = "v", gap = "sm", align = "center", justify = "between", grow = 1 }, {
+					ui.node("text", { key = "val", spans = { ui.span(if entry.value ~= "" then entry.value else "(empty)", "mono") }, grow = 1 }),
+					ui.button("Edit", {
+						key = "edit-cfg-" .. entry.key, size = "sm", variant = "quiet",
+						actions = { click = "open-config-edit=" .. entry.key },
+						disabled = not editable or cfg_saving,
+					}),
+				})
+			end
 			table.insert(cfg_rows, ui.node("row", { key = "cfg-" .. tostring(i), role = "backlog-table-item", gap = "md", align = "center" }, {
 				ui.node("text", { key = "k", role = "backlog-cfg-key", spans = { ui.span(entry.key, "mono muted") } }),
-				ui.node("text", { key = "v", spans = { ui.span(if entry.value ~= "" then entry.value else "(empty)", "mono") }, grow = 1 }),
+				right_node,
 			}))
 		end
 	end

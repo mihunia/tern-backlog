@@ -1,6 +1,7 @@
 --!strict
 
 local data = require("./backlog-data")
+local paths = require("./backlog-path")
 local writes = require("./backlog-write")
 local input = require("./text-draft")
 local forms = require("./backlog-form")
@@ -48,6 +49,10 @@ type State = {
 	config_entries: { data.ConfigEntry }?,
 	config_loading: boolean,
 	config_error: string?,
+	config_confirm: { key: string, value: string }?,
+	config_draft: { key: string, draft: input.Draft }?,
+	config_saving: boolean,
+	config_save_error: string?,
 	settings_revision: number,
 	doctor_output: string?,
 	doctor_ok: boolean?,
@@ -80,9 +85,13 @@ type State = {
 	tasks_view: "list" | "board" | "flow" | "calendar",
 	calendar_year: number,
 	calendar_month: number,
+	calendar_scale: "month" | "week",
+	calendar_anchor_date: string,
+	calendar_last_today: string,
 	calendar_field: calendar.DateField,
 	calendar_expanded_days: { [string]: boolean },
 	calendar_undated_open: boolean,
+	shortcuts_open: boolean,
 	list_scope: "active" | "completed" | "archived",
 	completed_tasks: { Task }?,
 	archived_tasks: { Task }?,
@@ -145,7 +154,7 @@ local INSTALL_LOCATIONS = {
 local CLI_SETUP = "Install Backlog.md 2.0.5+ or set BACKLOG_BOARD_EXECUTABLE to its trusted absolute path in the Tern host environment."
 
 local function absolute(value: any): boolean
-	return type(value) == "string" and string.sub(value, 1, 1) == "/" and not string.find(value, "%c")
+	return paths.is_absolute(value)
 end
 
 local function resolve_executable(): string?
@@ -153,7 +162,8 @@ local function resolve_executable(): string?
 	if configured and configured ~= "" then
 		return if absolute(configured) and tern.fs.exists(configured) then configured else nil
 	end
-	for _, path in INSTALL_LOCATIONS do
+	local candidates = if paths.is_windows() then paths.windows_candidates(tern.getenv) else INSTALL_LOCATIONS
+	for _, path in candidates do
 		if tern.fs.exists(path) then
 			return path
 		end
@@ -461,19 +471,35 @@ local function load_snapshot(
 end
 
 local function contains_directory(root: string, directory: string): boolean
-	local prefix = if root == "/" then "/" else root .. "/"
-	if directory ~= root and string.sub(directory, 1, #prefix) ~= prefix then
+	if not paths.is_inside(root, directory) then
 		return false
 	end
-	while directory ~= root do
+	local current = paths.normalize(directory)
+	local target = paths.normalize(root)
+	while not paths.same_path(current, target) do
 		-- A linked worktree has a .git file. An outer project must not claim it.
-		if tern.fs.exists(directory .. "/.git") then
+		if tern.fs.exists(paths.join(current, ".git")) then
 			return false
 		end
-		local parent = string.match(directory, "^(.*)/[^/]+$")
-		directory = if parent and parent ~= "" then parent else "/"
+		local parent = paths.parent_dir(current)
+		if not parent then
+			return false
+		end
+		current = parent
 	end
 	return true
+end
+
+local function merge_workspace_projects(existing: { data.WorkspaceProject }?, incoming: { data.WorkspaceProject }, root: string): { data.WorkspaceProject }
+	if #incoming >= 2 or not existing or #existing < 2 then
+		return incoming
+	end
+	for _, proj in existing do
+		if type(proj.path) == "string" and paths.same_path(proj.path, root) then
+			return existing
+		end
+	end
+	return incoming
 end
 
 local function load(state: State, cx: BlockCx, directory: string, executable: string, saved_root: string?, background: boolean?, had_error: boolean?)
@@ -482,8 +508,8 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 	local function valid(): boolean
 		return state.read_revision == revision
 	end
-	run(state, cx, directory, { "/bin/pwd", "-P" }, "Resolve project directory", "Reopen from a terminal in the checkout.", function(stdout)
-		local directory_path = string.gsub(stdout, "\n$", "")
+	run(state, cx, directory, paths.pwd_command(), "Resolve project directory", "Reopen from a terminal in the checkout.", function(stdout)
+		local directory_path = string.gsub(stdout, "\r?\n$", "")
 		if not absolute(directory_path) then
 			state.error = "Project directory unavailable. Reopen from a terminal in the checkout."
 			state.loading = false
@@ -492,6 +518,7 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 			cx:render()
 			return
 		end
+		directory_path = paths.normalize(directory_path)
 		state.directory = directory_path
 
 		local stats_args = { executable, "--project", ".", "statistics" }
@@ -513,8 +540,8 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 				return
 			end
 
-			local root: string = scope.path
-			if (saved_root and root ~= saved_root) or not contains_directory(root, directory_path) then
+			local root: string = paths.normalize(scope.path)
+			if (saved_root and not paths.same_path(root, saved_root)) or not contains_directory(root, directory_path) then
 				state.error = "The Backlog.md project directory could not be verified. Reopen the board from the intended project root."
 				state.loading = false
 				state.refreshing = false
@@ -538,6 +565,18 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 			end
 			if not state.poll_timer then
 				schedule_poll(state, cx)
+			end
+			if first_bind then
+				pcall(tern.process.run, { executable, "--project", ".", "workspace", "list", "--json" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+					if not is_live(state) or not valid() then return end
+					if not result.timed_out and result.status == 0 then
+						local projects = data.workspace_projects(result.stdout)
+						if projects then
+							state.workspace_projects = merge_workspace_projects(state.workspace_projects, projects, root)
+							cx:render()
+						end
+					end
+				end)
 			end
 			load_snapshot(state, cx, root, executable, valid, data.statuses_array(scope.statuses), background, had_error)
 		end, nil, valid)
@@ -723,6 +762,20 @@ end
 
 local function refresh(state: State, cx: BlockCx, force: boolean?, background: boolean?)
 	local directory, executable = state.root or state.directory, state.executable
+	local today = os.date("%Y-%m-%d") :: string
+	if state.calendar_last_today and today ~= state.calendar_last_today then
+		local prev_y, prev_m = calendar.parse_ymd(state.calendar_last_today)
+		local now_y, now_m = calendar.parse_ymd(today)
+		if state.calendar_anchor_date == state.calendar_last_today then
+			state.calendar_anchor_date = today
+		end
+		if prev_y and prev_m and now_y and now_m and state.calendar_year == prev_y and state.calendar_month == prev_m then
+			state.calendar_year = now_y
+			state.calendar_month = now_m
+		end
+		state.calendar_last_today = today
+		cx:render()
+	end
 	local busy = state.loading or state.refreshing or (background == true and state.polling)
 	if (force or not busy) and directory and executable then
 		local had_error = state.error ~= nil
@@ -1548,7 +1601,7 @@ local function submit_section_op(state: State, cx: BlockCx, section: "drafts" | 
 					if op_kind == "delete" then
 						live.section_detail = nil
 					elseif is_live(live) and boards[root] and boards[root][live]
-						and (op_kind == "archive" or op_kind == "restore" or op_kind == "edit" or op_kind == "accept" or op_kind == "reject")
+						and (op_kind == "archive" or op_kind == "restore" or op_kind == "edit" or op_kind == "accept" or op_kind == "reject" or op_kind == "supersede")
 					then
 						open_section_detail(live, boards[root][live], sd.section, sd.id)
 					end
@@ -1563,6 +1616,47 @@ local function submit_section_op(state: State, cx: BlockCx, section: "drafts" | 
 		state.section_error = "That item already has a pending change in this checkout."
 	end
 	render_checkout(root)
+end
+
+local function submit_supersede_new(state: State, cx: BlockCx)
+	local sd = state.section_detail
+	if not sd or not sd.decision or sd.decision.archived or not state.executable or not can_write(state) then
+		return
+	end
+	local title = if sd.supersede_draft then data.trim(sd.supersede_draft.text) else ""
+	if title == "" then
+		sd.supersede_error = "Enter a title for the replacement decision."
+		return
+	end
+	local d = sd.decision
+	if string.lower(d.status) == "superseded" then
+		sd.supersede_error = "This decision is already superseded."
+		return
+	end
+	sd.supersede_error = nil
+	sd.supersede_open = false
+	sd.supersede_focused = false
+	sd.supersede_draft = nil
+	submit_section_op(state, cx, "decisions", "decision:" .. d.id, {
+		key = "decision:" .. d.id,
+		executable = state.executable,
+		decision_op = {
+			kind = "supersede",
+			id = d.id,
+			title = title,
+			status = "accepted",
+			expected_title = d.title,
+			expected_archived = false,
+			expected_status = d.status,
+		},
+		finish = function(message)
+			if message and is_live(state) and state.section_detail == sd then
+				sd.supersede_open = true
+				sd.supersede_draft = { text = title, cursor = input.length(title) }
+				sd.supersede_error = message
+			end
+		end,
+	})
 end
 
 local function submit_draft_form(state: State, cx: BlockCx)
@@ -1942,7 +2036,7 @@ load_settings = function(state: State, cx: BlockCx)
 		if not is_live(state) or state.settings_revision ~= rev then return end
 		if not result.timed_out and result.status == 0 then
 			local projects = data.workspace_projects(result.stdout)
-			if projects then state.workspace_projects = projects end
+			if projects then state.workspace_projects = merge_workspace_projects(state.workspace_projects, projects, root) end
 		end
 		cx:render()
 	end)
@@ -2055,9 +2149,173 @@ local function submit_archive_all_done(state: State, cx: BlockCx)
 	end
 end
 
+local function submit_config_edit(state: State, cx: BlockCx)
+	local cd = state.config_draft
+	if not cd or not can_write(state) then
+		return
+	end
+	local normalized, err = data.validate_config_value(cd.key, cd.draft.text, state.all_statuses)
+	if err or normalized == nil then
+		state.config_save_error = err or "Invalid configuration value."
+		return
+	end
+	state.config_save_error = nil
+	state.config_draft = nil
+	state.config_confirm = { key = cd.key, value = normalized }
+	cx:frame({ { "focus", tern.json.null } })
+end
+
+local function submit_config_set(state: State, cx: BlockCx)
+	local root, executable, confirm = state.root, state.executable, state.config_confirm
+	if not root or not executable or not confirm or state.config_saving or not can_write(state) then
+		return
+	end
+	state.config_saving = true
+	state.config_save_error = nil
+	local accepted = writes.enqueue(root, {
+		key = "config:" .. confirm.key,
+		executable = executable,
+		config_op = { config_key = confirm.key, value = confirm.value },
+		finish = function(message)
+			if is_live(state) then
+				state.config_saving = false
+				if message then
+					state.config_save_error = message
+				else
+					state.config_confirm = nil
+					state.config_draft = nil
+					state.config_save_error = nil
+					load_settings(state, cx)
+				end
+				cx:render()
+			end
+			reconcile(root)
+		end,
+	})
+	if not accepted then
+		state.config_saving = false
+		state.config_save_error = "That setting already has a pending change."
+	end
+end
+
 local function clear_transient_confirms(state: State)
 	state.archive_done_confirm = nil
 	state.doctor_fix_confirm = false
+	state.config_confirm = nil
+	state.config_draft = nil
+	state.config_save_error = nil
+	state.shortcuts_open = false
+	if state.section_detail then
+		state.section_detail.supersede_open = false
+		state.section_detail.supersede_focused = false
+		state.section_detail.supersede_error = nil
+	end
+end
+
+local function switch_project(state: State, cx: BlockCx, target_path: string)
+	local executable = state.executable
+	if not executable or not paths.is_absolute(target_path) then
+		return
+	end
+	if state.root and paths.same_path(target_path, state.root) then
+		clear_transient_confirms(state)
+		state.mode = "tasks"
+		return
+	end
+	local timer = state.poll_timer
+	state.poll_timer = nil
+	if timer then
+		timer:cancel()
+	end
+	local old_root = state.root
+	if old_root and boards[old_root] then
+		boards[old_root][state] = nil
+		if next(boards[old_root]) == nil then
+			boards[old_root] = nil
+		end
+	end
+	clear_transient_confirms(state)
+	state.scope_revision += 1
+	state.section_revision += 1
+	state.settings_revision += 1
+	state.global_search_revision += 1
+	state.root = nil
+	state.directory = target_path
+	state.name = nil
+	state.mode = "tasks"
+	state.list_scope = "active"
+	state.section_scope = "active"
+	state.columns = {}
+	state.locations = {}
+	state.all_statuses = {}
+	state.all_tasks = {}
+	state.count = 0
+	state.updated = nil
+	state.snapshot_digest = nil
+	state.stats = nil
+	state.column = 1
+	state.selected = nil
+	state.filtered_count = 0
+	state.detail = nil
+	state.form = nil
+	state.milestone_form = nil
+	state.draft_form = nil
+	state.doc_form = nil
+	state.decision_form = nil
+	state.picker = nil
+	state.section_detail = nil
+	state.record_confirm = nil
+	state.milestone_confirm = nil
+	state.milestone_error = nil
+	state.milestone_load_error = nil
+	state.milestones = {}
+	state.archived_milestones = {}
+	state.milestone_labels = {}
+	state.milestone_collapsed = {}
+	state.milestone_show_all = {}
+	state.drafts = nil
+	state.archived_drafts = nil
+	state.docs = nil
+	state.archived_docs = nil
+	state.decisions = nil
+	state.archived_decisions = nil
+	state.completed_tasks = nil
+	state.archived_tasks = nil
+	state.completed_lookup_failed = nil
+	state.archived_lookup_failed = nil
+	state.scope_loading = false
+	state.scope_error = nil
+	state.section_loading = false
+	state.section_error = nil
+	state.config_entries = nil
+	state.config_loading = false
+	state.config_error = nil
+	state.config_saving = false
+	state.doctor_output = nil
+	state.doctor_ok = nil
+	state.doctor_loading = false
+	state.global_search_draft = { text = "", cursor = 0 }
+	state.global_search_focused = false
+	state.global_search_results = nil
+	state.global_search_loading = false
+	state.global_search_error = nil
+	state.search_draft = { text = "", cursor = 0 }
+	state.search_focused = false
+	state.filters = filters.empty()
+	state.filter_options = filters.build_options({}, {})
+	state.filters_open = false
+	state.filter_select_open = {}
+	state.filter_select_active = {}
+	state.list_collapsed = {}
+	state.calendar_expanded_days = {}
+	state.workflow_expanded = {}
+	state.move_error = nil
+	state.error = nil
+	state.loading = true
+	state.refreshing = false
+	state.polling = false
+	cx:render()
+	load(state, cx, target_path, executable, nil)
 end
 
 local function switch_section_mode(state: State, cx: BlockCx, target: "drafts" | "docs" | "decisions")
@@ -2138,6 +2396,7 @@ local board: BlockDef<State> = {
 			board_lanes = false,
 			archive_done_confirm = nil,
 			config_loading = false,
+			config_saving = false,
 			settings_revision = 0,
 			doctor_loading = false,
 			doctor_fix_confirm = false,
@@ -2149,9 +2408,13 @@ local board: BlockDef<State> = {
 			tasks_view = "board",
 			calendar_year = (os.date("*t") :: any).year,
 			calendar_month = (os.date("*t") :: any).month,
+			calendar_scale = "month",
+			calendar_anchor_date = os.date("%Y-%m-%d") :: string,
+			calendar_last_today = os.date("%Y-%m-%d") :: string,
 			calendar_field = "due",
 			calendar_expanded_days = {},
 			calendar_undated_open = false,
+			shortcuts_open = false,
 			list_scope = "active",
 			scope_loading = false,
 			scope_revision = 0,
@@ -2219,7 +2482,10 @@ local board: BlockDef<State> = {
 		elseif state.picker then
 			return { main = views.picker_view(state.picker) }
 		elseif state.section_detail then
-			return { main = sections_view.section_detail_view(state, view_deps, state.section_detail) }
+			return {
+				main = sections_view.section_detail_view(state, view_deps, state.section_detail),
+				layer = if state.shortcuts_open then ui.col({ views.shortcuts_modal() }) else nil,
+			}
 		end
 		local detail = state.detail
 		local drawer = detail and views.uses_detail_panel(state, cx)
@@ -2234,10 +2500,41 @@ local board: BlockDef<State> = {
 			else views.with_sidebar(state, view_deps, views.board_view(state, view_deps, cx, detail))
 		return {
 			main = main,
-			layer = if detail and drawer then ui.col({ views.details_view(state, view_deps, detail, true) }) else nil,
+			layer = if state.shortcuts_open
+				then ui.col({ views.shortcuts_modal() })
+				elseif detail and drawer
+				then ui.col({ views.details_view(state, view_deps, detail, true) })
+				else nil,
 		}
 	end,
 	key = function(state, key, cx)
+		if state.config_draft and state.mode == "settings" then
+			if state.config_saving then return false end
+			if key.name == "escape" then
+				state.config_draft = nil
+				state.config_save_error = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" then
+				submit_config_edit(state, cx)
+			else
+				return input.key(state.config_draft.draft, key, false)
+			end
+			return true
+		end
+		if state.section_detail and state.section_detail.supersede_open and state.section_detail.supersede_focused and state.section_detail.supersede_draft then
+			local sd = state.section_detail
+			if key.name == "escape" then
+				sd.supersede_open = false
+				sd.supersede_focused = false
+				sd.supersede_error = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif key.name == "enter" then
+				submit_supersede_new(state, cx)
+			else
+				return input.key(sd.supersede_draft :: input.Draft, key, false)
+			end
+			return true
+		end
 		if state.draft_form then
 			local df = state.draft_form
 			if df.saving then return false end
@@ -2361,6 +2658,13 @@ local board: BlockDef<State> = {
 			end
 			return true
 		end
+		if state.shortcuts_open then
+			if key.name == "escape" or key.name == "?" or key.text == "?" or (key.name == "/" and key.shift) then
+				state.shortcuts_open = false
+				cx:frame({ { "focus", tern.json.null } })
+			end
+			return true
+		end
 		if key.name == "k" and (key.meta or key.ctrl) and not state.form and not state.milestone_form and not state.draft_form and not state.doc_form and not state.decision_form then
 			cancel_scope_load(state)
 			clear_transient_confirms(state)
@@ -2462,13 +2766,33 @@ local board: BlockDef<State> = {
 			end
 			return true
 		end
+		if (key.name == "?" or key.text == "?" or (key.name == "/" and key.shift)) and not state.picker then
+			state.shortcuts_open = not state.shortcuts_open
+			if state.shortcuts_open then
+				state.search_focused = false
+				state.global_search_focused = false
+			end
+			cx:frame({ { "focus", tern.json.null } })
+			return true
+		end
 		if key.name == "/" and not state.detail and not state.section_detail then
 			if state.mode == "search" then
 				state.global_search_focused = true
 				cx:frame({ { "focus", "main.workspace.body.global-search-bar.right.search-wrap.global-search" } })
-			else
+			elseif (state.mode == "tasks" or state.mode == "milestones") and state.updated then
 				state.search_focused = true
 				cx:frame({ { "focus", "main.workspace.body.filter-bar.right.search-wrap.search" } })
+			else
+				cancel_scope_load(state)
+				clear_transient_confirms(state)
+				state.section_revision += 1
+				state.section_loading = false
+				state.mode = "search"
+				state.picker = nil
+				state.search_focused = false
+				state.global_search_focused = true
+				cx:render()
+				cx:frame({ { "focus", "main.workspace.body.global-search-bar.right.search-wrap.global-search" } })
 			end
 			return true
 		elseif key.name == "n" and not state.section_detail then
@@ -2528,6 +2852,9 @@ local board: BlockDef<State> = {
 			return true
 		elseif key.name == "escape" and state.doctor_fix_confirm then
 			state.doctor_fix_confirm = false
+			return true
+		elseif key.name == "escape" and state.config_confirm then
+			state.config_confirm = nil
 			return true
 		elseif key.name == "escape" and state.milestone_confirm then
 			state.milestone_confirm = nil
@@ -2821,6 +3148,24 @@ local board: BlockDef<State> = {
 			state.global_search_focused = true
 			cx:frame({ { "focus", ev.id } })
 			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.config%-edit%-input$") and state.config_draft and not state.config_saving then
+			input.edit(state.config_draft.draft, ev, false)
+			state.config_save_error = nil
+			return
+		elseif ev.ev == "focus" and type(ev.id) == "string" and string.match(ev.id, "%.config%-edit%-input$") and state.config_draft then
+			cx:frame({ { "focus", ev.id } })
+			return
+		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.supersede%-title%-input$") and state.section_detail and state.section_detail.supersede_open then
+			if not state.section_detail.supersede_draft then state.section_detail.supersede_draft = { text = "", cursor = 0 } end
+			state.section_detail.supersede_focused = true
+			input.edit(state.section_detail.supersede_draft, ev, false)
+			state.section_detail.supersede_error = nil
+			return
+		elseif ev.ev == "focus" and type(ev.id) == "string" and string.match(ev.id, "%.supersede%-title%-input$") and state.section_detail and state.section_detail.supersede_open then
+			if not state.section_detail.supersede_draft then state.section_detail.supersede_draft = { text = "", cursor = 0 } end
+			state.section_detail.supersede_focused = true
+			cx:frame({ { "focus", ev.id } })
+			return
 		elseif ev.ev == "edit" and type(ev.id) == "string" and string.match(ev.id, "%.answer%-input%-(%d+)$") and state.detail and not state.detail.answer_saving then
 			local q_num = tonumber(string.match(ev.id, "%.answer%-input%-(%d+)$"))
 			if q_num then
@@ -2908,6 +3253,26 @@ local board: BlockDef<State> = {
 				return
 			elseif ev.act == "toggle-ready-filter" then
 				state.filters.ready_only = not state.filters.ready_only
+				rebuild_columns(state)
+				return
+			elseif ev.act == "toggle-waiting-filter" then
+				state.filters.waiting_only = not state.filters.waiting_only
+				rebuild_columns(state)
+				return
+			elseif ev.act == "toggle-overdue-filter" then
+				state.filters.overdue_only = not state.filters.overdue_only
+				rebuild_columns(state)
+				return
+			elseif ev.act == "toggle-blocked-filter" then
+				state.filters.blocked_only = not state.filters.blocked_only
+				rebuild_columns(state)
+				return
+			elseif ev.act == "toggle-mine-filter" and type(ev.value) == "string" and ev.value ~= "" then
+				if string.lower(state.filters.assignee) == string.lower(ev.value) then
+					state.filters.assignee = ""
+				else
+					state.filters.assignee = ev.value
+				end
 				rebuild_columns(state)
 				return
 			elseif ev.act == "toggle-filters" then
@@ -3014,6 +3379,49 @@ local board: BlockDef<State> = {
 				state.doctor_fix_confirm = false
 			elseif ev.act == "confirm-doctor-fix" and can_write(state) then
 				run_doctor(state, cx, true)
+			elseif ev.act == "prompt-config-set" and type(ev.value) == "string" and can_write(state) and not state.config_saving then
+				local sep = string.find(ev.value, "|", 1, true)
+				if sep then
+					local k = string.sub(ev.value, 1, sep - 1)
+					local v = string.sub(ev.value, sep + 1)
+					local normalized, err = data.validate_config_value(k, v, state.all_statuses)
+					if err or normalized == nil then
+						state.config_save_error = err or "Invalid configuration value."
+					else
+						state.config_save_error = nil
+						state.config_draft = nil
+						state.config_confirm = { key = k, value = normalized }
+					end
+				end
+			elseif ev.act == "confirm-config-set" and can_write(state) and not state.config_saving then
+				submit_config_set(state, cx)
+			elseif ev.act == "cancel-config-set" and not state.config_saving then
+				state.config_confirm = nil
+			elseif ev.act == "open-config-edit" and type(ev.value) == "string" and can_write(state) and not state.config_saving then
+				local k = ev.value
+				local cur = ""
+				for _, entry in state.config_entries or {} do
+					if entry.key == k then
+						cur = if entry.value == "(not set)" or entry.value == "[]" then "" else entry.value
+						break
+					end
+				end
+				state.config_save_error = nil
+				state.config_confirm = nil
+				state.config_draft = { key = k, draft = { text = cur, cursor = input.length(cur) } }
+				cx:render()
+				for i, entry in state.config_entries or {} do
+					if entry.key == k then
+						cx:frame({ { "focus", "main.workspace.body.settings-scroll.config-card.cfg-" .. tostring(i) .. ".edit.config-edit-input" } })
+						break
+					end
+				end
+			elseif ev.act == "submit-config-edit" and not state.config_saving then
+				submit_config_edit(state, cx)
+			elseif ev.act == "cancel-config-edit" and not state.config_saving then
+				state.config_draft = nil
+				state.config_save_error = nil
+				cx:frame({ { "focus", tern.json.null } })
 			elseif ev.act == "toggle-board-lanes" then
 				state.archive_done_confirm = nil
 				state.board_lanes = not state.board_lanes
@@ -3106,18 +3514,75 @@ local board: BlockDef<State> = {
 				state.mode = "tasks"
 				state.tasks_view = "calendar"
 				state.search_focused = false
-			elseif ev.act == "cal-prev" then
-				local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, -1)
-				state.calendar_year = ny
-				state.calendar_month = nm
-			elseif ev.act == "cal-next" then
-				local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, 1)
-				state.calendar_year = ny
-				state.calendar_month = nm
-			elseif ev.act == "cal-today" then
+			elseif ev.act == "toggle-shortcuts" then
+				state.shortcuts_open = not state.shortcuts_open
+				if state.shortcuts_open then
+					state.search_focused = false
+					state.global_search_focused = false
+				end
+				cx:frame({ { "focus", tern.json.null } })
+			elseif ev.act == "close-shortcuts" then
+				state.shortcuts_open = false
+				cx:frame({ { "focus", tern.json.null } })
+			elseif ev.act == "switch-project" and type(ev.value) == "string" then
+				switch_project(state, cx, ev.value)
+			elseif ev.act == "cal-scale-month" then
+				local ay, am = calendar.parse_ymd(state.calendar_anchor_date)
+				if ay and am then
+					state.calendar_year = ay
+					state.calendar_month = am
+				end
+				state.calendar_scale = "month"
+			elseif ev.act == "cal-scale-week" then
 				local now = os.date("*t") :: any
-				state.calendar_year = now.year
-				state.calendar_month = now.month
+				if state.calendar_scale ~= "week" then
+					if state.calendar_year == now.year and state.calendar_month == now.month then
+						state.calendar_anchor_date = os.date("%Y-%m-%d") :: string
+					else
+						state.calendar_anchor_date = calendar.format_ymd(state.calendar_year, state.calendar_month, 1)
+					end
+				end
+				state.calendar_scale = "week"
+			elseif ev.act == "cal-jump-overdue" then
+				cancel_scope_load(state)
+				clear_transient_confirms(state)
+				state.filters.overdue_only = true
+				state.mode = "tasks"
+				state.tasks_view = "list"
+				state.list_scope = "active"
+				state.search_focused = false
+				rebuild_columns(state)
+			elseif ev.act == "cal-prev" then
+				if state.calendar_scale == "week" then
+					local next_anchor = calendar.shift_days(state.calendar_anchor_date, -7)
+					state.calendar_anchor_date = next_anchor
+					local ay, am = calendar.parse_ymd(next_anchor)
+					if ay and am then state.calendar_year, state.calendar_month = ay, am end
+				else
+					local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, -1)
+					state.calendar_year = ny
+					state.calendar_month = nm
+				end
+			elseif ev.act == "cal-next" then
+				if state.calendar_scale == "week" then
+					local next_anchor = calendar.shift_days(state.calendar_anchor_date, 7)
+					state.calendar_anchor_date = next_anchor
+					local ay, am = calendar.parse_ymd(next_anchor)
+					if ay and am then state.calendar_year, state.calendar_month = ay, am end
+				else
+					local ny, nm = calendar.shift_month(state.calendar_year, state.calendar_month, 1)
+					state.calendar_year = ny
+					state.calendar_month = nm
+				end
+			elseif ev.act == "cal-today" then
+				local today = os.date("%Y-%m-%d") :: string
+				local now_y, now_m = calendar.parse_ymd(today)
+				if now_y and now_m then
+					state.calendar_year = now_y
+					state.calendar_month = now_m
+				end
+				state.calendar_anchor_date = today
+				state.calendar_last_today = today
 			elseif ev.act == "cal-field-due" then
 				state.calendar_field = "due"
 			elseif ev.act == "cal-field-updated" then
@@ -3240,6 +3705,44 @@ local board: BlockDef<State> = {
 			elseif ev.act == "prompt-detail-decision-reject" and can_write(state) and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived then
 				local d = state.section_detail.decision
 				state.record_confirm = { section = "decisions", kind = "reject", id = d.id, title = d.title, expected_archived = false, expected_status = d.status }
+			elseif ev.act == "open-supersede" and can_write(state) and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived and string.lower(state.section_detail.decision.status) ~= "superseded" then
+				local sd = state.section_detail
+				sd.supersede_open = true
+				sd.supersede_error = nil
+				if not sd.supersede_draft then sd.supersede_draft = { text = "", cursor = 0 } end
+				sd.supersede_focused = true
+				cx:render()
+				cx:frame({ { "focus", "main.supersede-panel.new-sup-row.supersede-title-input" } })
+			elseif ev.act == "cancel-supersede" and state.section_detail then
+				local sd = state.section_detail
+				sd.supersede_open = false
+				sd.supersede_focused = false
+				sd.supersede_error = nil
+				cx:frame({ { "focus", tern.json.null } })
+			elseif ev.act == "submit-supersede-new" then
+				submit_supersede_new(state, cx)
+			elseif ev.act == "supersede-with" and type(ev.value) == "string" and can_write(state) and state.section_detail and state.section_detail.decision and not state.section_detail.decision.archived and string.lower(state.section_detail.decision.status) ~= "superseded" then
+				local sd = state.section_detail
+				local d = sd.decision :: data.DecisionDetails
+				local with_id = ev.value
+				sd.supersede_open = false
+				sd.supersede_focused = false
+				sd.supersede_error = nil
+				sd.supersede_draft = nil
+				submit_section_op(state, cx, "decisions", "decision:" .. d.id, {
+					key = "decision:" .. d.id,
+					extra_keys = { "decision:" .. with_id },
+					executable = state.executable,
+					decision_op = {
+						kind = "supersede",
+						id = d.id,
+						with_id = with_id,
+						expected_title = d.title,
+						expected_archived = false,
+						expected_status = d.status,
+					},
+					finish = function() end,
+				})
 			elseif ev.act == "edit-doc" and state.section_detail and state.section_detail.doc and not state.section_detail.doc.archived and can_write(state) then
 				state.doc_form = records.new_doc_form("edit", state.section_detail.doc)
 				cx:render()

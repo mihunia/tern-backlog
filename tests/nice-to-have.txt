@@ -1,0 +1,42 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && TODAY=$(date +%Y-%m-%d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init nth-ui --defaults >/dev/null && backlog task create --status='To Do' --priority=high --type=bug --assignee='@Mihai' --due-date='2020-01-10' -- 'Overdue past bug' >/dev/null && backlog task create --status='In Progress' --priority=medium --type=feature --assignee='@Mihai' --due-date=\"$TODAY\" -- 'Current week feature' >/dev/null && backlog task create --status='Done' --priority=low --type=task -- 'Finished item' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "nth-ui"
+plugins expect "Overdue past bug"
+zoom
+
+# Overview timing KPIs
+click "[data-id*='mode-overview']"
+plugins expect "Cycle time (avg)"
+plugins expect "WIP age (avg)"
+plugins expect "Backlog age (avg)"
+shot nth-overview
+
+# Slash outside Tasks / Search cleanly opens Global Search
+key /
+expect-node "[data-id*='global-search']"
+plugins expect "Type to search"
+shot nth-slash-search
+
+# Calendar: Week view + clickable N overdue link
+click "[data-id*='mode-tasks']"
+plugins expect "Overdue past bug"
+click "[data-id*='view-calendar']"
+plugins expect "1 overdue"
+click "[data-id*='cal-scale-week']"
+plugins expect "this week"
+plugins expect "In Progress"
+shot nth-calendar-week
+
+click "[data-id*='cal-overdue-link']"
+plugins expect "Overdue past bug"
+plugins expect "1 of 3 shown"
+shot nth-overdue-jump
+
+# Keyboard shortcuts modal (?)
+click "[data-id*='shortcuts-help']"
+expect-node "[data-role='backlog-shortcuts-modal']"
+shot nth-shortcuts
+click "[data-id*='shortcuts-overlay'] [data-id*='close']"

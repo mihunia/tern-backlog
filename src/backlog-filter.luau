@@ -2,12 +2,16 @@
 
 local data = require("./backlog-data")
 local forms = require("./backlog-form")
+local calendar = require("./backlog-calendar")
 
 type Task = data.Task
 
 export type Filters = {
 	query: string,
 	ready_only: boolean,
+	waiting_only: boolean,
+	overdue_only: boolean,
+	blocked_only: boolean,
 	status: string,
 	exclude_status: string,
 	assignee: string,
@@ -33,6 +37,9 @@ local function empty(): Filters
 	return {
 		query = "",
 		ready_only = false,
+		waiting_only = false,
+		overdue_only = false,
+		blocked_only = false,
 		status = "",
 		exclude_status = "",
 		assignee = "",
@@ -69,6 +76,9 @@ end
 local function reset(filters: Filters)
 	filters.query = ""
 	filters.ready_only = false
+	filters.waiting_only = false
+	filters.overdue_only = false
+	filters.blocked_only = false
 	filters.status = ""
 	filters.exclude_status = ""
 	filters.assignee = ""
@@ -89,7 +99,17 @@ local function dropdown_count(filters: Filters): number
 end
 
 local function is_active(filters: Filters): boolean
-	return data.trim(filters.query) ~= "" or filters.ready_only or dropdown_count(filters) > 0
+	return data.trim(filters.query) ~= ""
+		or filters.ready_only
+		or filters.waiting_only
+		or filters.overdue_only
+		or filters.blocked_only
+		or dropdown_count(filters) > 0
+end
+
+local function is_done_status(status: string): boolean
+	local key = string.lower(data.trim(status))
+	return key == "done" or key == "completed" or key == "complete" or key == "closed"
 end
 
 local function list_contains_lower(items: { string }?, needle: string): boolean
@@ -138,9 +158,22 @@ local function query_matches(task: Task, needle: string, milestone_labels: { [st
 	return false
 end
 
-local function matches(task: Task, filters: Filters, milestone_labels: { [string]: string }?): boolean
+local function matches(task: Task, filters: Filters, milestone_labels: { [string]: string }?, today_opt: string?): boolean
 	if filters.ready_only and task.isReady ~= true then
 		return false
+	end
+	if filters.waiting_only and not ((task.openQuestionCount or 0) > 0 or task.needsFeedback == true) then
+		return false
+	end
+	if filters.blocked_only and task.isBlocked ~= true then
+		return false
+	end
+	if filters.overdue_only then
+		local today = today_opt or (os.date("%Y-%m-%d") :: string)
+		local due = calendar.extract_date(task.dueDate)
+		if not due or not calendar.is_overdue(due, today, is_done_status(task.status)) then
+			return false
+		end
 	end
 	if filters.status ~= "" and string.lower(task.status) ~= string.lower(filters.status) then
 		return false

@@ -127,6 +127,36 @@
   padding: 2px 6px 0;
 }
 
+[data-role="backlog-quick-filters"] {
+  flex-shrink: 0;
+  padding: 0 6px 2px;
+}
+
+.sf-button[data-role="backlog-qf-waiting"] {
+  color: var(--warn-ink) !important;
+  border-color: var(--warn-border) !important;
+  background: var(--warn-tint) !important;
+}
+
+.sf-button[data-role="backlog-qf-waiting-active"] {
+  color: var(--t1) !important;
+  border-color: var(--warn-ink) !important;
+  background: var(--warn-tint) !important;
+  box-shadow: inset 0 0 0 1px var(--warn-ink) !important;
+}
+
+.sf-button[data-role="backlog-qf-overdue"] {
+  color: var(--bad-ink) !important;
+  border-color: var(--bad-border) !important;
+}
+
+.sf-button[data-role="backlog-qf-overdue-active"],
+.sf-button[data-role="backlog-qf-blocked-active"] {
+  color: var(--bad-ink) !important;
+  border-color: var(--bad-ink) !important;
+  background: var(--bad-tint) !important;
+}
+
 [data-role="backlog-filter-right"] {
   max-width: 380px;
 }
@@ -593,6 +623,28 @@
   font-size: 1.02em;
 }
 
+[data-role="backlog-cal-week-label"] {
+  min-width: 18ch;
+  text-align: center;
+  font-size: 1.02em;
+}
+
+.sf-button[data-role="backlog-cal-overdue-link"],
+[data-role="backlog-cal-overdue-link"] {
+  color: var(--bad-ink) !important;
+  font-weight: 600 !important;
+  padding: 0 4px !important;
+  min-height: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  text-decoration: underline;
+}
+
+.sf-button[data-role="backlog-cal-overdue-link"]:hover,
+[data-role="backlog-cal-overdue-link"]:hover {
+  background: var(--bad-tint) !important;
+}
+
 [data-role="backlog-cal-weekdays"] {
   flex-shrink: 0;
   display: grid !important;
@@ -661,6 +713,30 @@
 [data-role="backlog-cal-cell-today"] {
   border-color: var(--accent-ring);
   background: var(--accent-tint);
+}
+
+[data-role="backlog-cal-week-cell"],
+[data-role="backlog-cal-week-cell-today"] {
+  min-width: 0;
+  max-width: 100%;
+  min-height: 220px;
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 6px;
+  border: 1px solid var(--l1);
+  border-radius: 8px;
+  background: var(--fill-1);
+}
+
+[data-role="backlog-cal-week-cell-today"] {
+  border-color: var(--accent-ring);
+  background: var(--accent-tint);
+}
+
+[data-role="backlog-cal-week-cell"]:hover [data-role="backlog-cal-add"],
+[data-role="backlog-cal-week-cell-today"]:hover [data-role="backlog-cal-add"] {
+  opacity: 1;
 }
 
 [data-role="backlog-cal-dayhead"] {
@@ -734,6 +810,51 @@
 
 [data-role="backlog-cal-task-overdue"]:hover {
   border-color: var(--bad-ink);
+}
+
+[data-role="backlog-cal-task-rich"],
+[data-role="backlog-cal-task-done-rich"],
+[data-role="backlog-cal-task-overdue-rich"] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 5px 7px;
+  border: 1px solid var(--l1);
+  border-radius: 6px;
+  background: var(--bg-4);
+  cursor: pointer;
+}
+
+[data-role="backlog-cal-task-rich"] > *,
+[data-role="backlog-cal-task-done-rich"] > *,
+[data-role="backlog-cal-task-overdue-rich"] > * {
+  pointer-events: none;
+}
+
+[data-role="backlog-cal-task-done-rich"] {
+  opacity: 0.65;
+}
+
+[data-role="backlog-cal-task-rich"]:hover,
+[data-role="backlog-cal-task-done-rich"]:hover {
+  border-color: var(--l2);
+  background: var(--fill-2);
+  opacity: 1;
+}
+
+[data-role="backlog-cal-task-overdue-rich"] {
+  border-color: var(--bad-border);
+  background: var(--bad-tint);
+}
+
+[data-role="backlog-cal-task-overdue-rich"]:hover {
+  border-color: var(--bad-ink);
+}
+
+[data-role="backlog-cal-task-meta"] {
+  font-size: 0.72em;
 }
 
 [data-role="backlog-cal-prio-high"],
@@ -1042,6 +1163,38 @@
   flex: 1 1 auto;
   width: 100%;
   min-width: 0;
+}
+
+[data-role="backlog-list-row-subtask"],
+[data-role="backlog-list-row-subtask-2"],
+[data-role="backlog-list-row-subtask-3"] {
+  display: flex;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+[data-role="backlog-list-row-subtask"] {
+  padding-left: 20px;
+}
+
+[data-role="backlog-list-row-subtask-2"] {
+  padding-left: 38px;
+}
+
+[data-role="backlog-list-row-subtask-3"] {
+  padding-left: 56px;
+}
+
+[data-role="backlog-list-sub-arrow"] {
+  flex-shrink: 0;
+  font-size: 0.9em;
+}
+
+.sf-badge[data-role="backlog-parent-badge"] {
+  font-size: 0.78em;
+  border-radius: 4px;
 }
 
 [data-role="backlog-list-id"] {
@@ -1471,4 +1624,88 @@
   font-weight: 600 !important;
   padding: 1px 6px !important;
   line-height: 1.25 !important;
+}
+
+[data-role="backlog-ws-switcher"] {
+  padding-left: 0;
+}
+
+[data-role="backlog-table-item-active"] {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-ring);
+}
+
+.sf-button[data-role="backlog-help-button"],
+[data-role="backlog-help-button"] {
+  min-width: 28px !important;
+  padding: 0 7px !important;
+  font-weight: 600 !important;
+}
+
+[data-role="backlog-shortcuts-overlay"] {
+  position: absolute;
+  inset: 0;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  pointer-events: auto;
+  z-index: 20;
+}
+
+[data-role="backlog-shortcuts-backdrop"] {
+  position: absolute;
+  inset: 0;
+  background: rgb(0 0 0 / 45%);
+  pointer-events: auto;
+}
+
+[data-role="backlog-shortcuts-modal"] {
+  position: relative;
+  z-index: 1;
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 16px 20px;
+  border: 1px solid var(--l2);
+  border-radius: 10px;
+  background: var(--bg-4);
+  box-shadow: 0 18px 48px rgb(0 0 0 / 32%);
+  pointer-events: auto;
+}
+
+[data-role="backlog-shortcuts-row"] {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--l1);
+  font-size: 0.9em;
+}
+
+[data-role="backlog-shortcuts-row"]:last-child {
+  border-bottom: none;
+}
+
+[data-role="backlog-kbd"] {
+  padding: 2px 7px;
+  border: 1px solid var(--l2);
+  border-radius: 5px;
+  background: var(--fill-2);
+  font-size: 0.82em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-role="backlog-supersede-chips"] {
+  max-height: 108px;
+  overflow-y: auto;
+  align-content: flex-start;
+}
+
+.sf-button[data-role="backlog-supersede-chip"],
+[data-role="backlog-supersede-chip"] {
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

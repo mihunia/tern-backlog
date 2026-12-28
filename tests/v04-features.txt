@@ -1,0 +1,63 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init v04-ui --defaults >/dev/null && backlog task create --status='To Do' --priority=high --type=feature --assignee='@Mihai' -- 'Parent epic' >/dev/null && backlog task create --status='Done' --priority=medium --type=task --parent=TASK-1 -- 'Done child' >/dev/null && backlog task create --status='To Do' --priority=low --type=task --parent=TASK-1 -- 'Open child' >/dev/null && backlog task ask TASK-1 'Ship in 0.4?' >/dev/null && backlog task create --status='To Do' --priority=high --type=bug --due-date='2020-01-10' --dep=TASK-1 -- 'Blocked overdue task' >/dev/null && backlog decision create --status=accepted --decision='Use JSON' -- 'Storage v1' >/dev/null && backlog decision create --status=proposed --decision='Use SQLite' -- 'Storage v2' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Parent epic"
+plugins expect "↳ 1/2"
+plugins expect "1 waiting for you"
+plugins expect "Overdue (1)"
+plugins expect "Blocked (1)"
+plugins expect "Mine (@Mihai)"
+zoom
+shot v04-board
+
+# Quick filter pills
+click "[data-id*='qf-waiting']"
+plugins expect "1 of 4 shown"
+click "[data-id*='qf-waiting']"
+click "[data-id*='qf-blocked']"
+plugins expect "Blocked overdue task"
+click "[data-id*='clear-filters']"
+
+# List view subtask nesting
+click "[data-id*='view-list']"
+plugins expect "Done child"
+plugins expect "Open child"
+plugins expect "↳ 1/2"
+shot v04-list
+
+# Decision supersede flow
+click "[data-id*='mode-decisions']"
+plugins expect "Storage v1"
+click "[data-id*='dec-decision-1.row.right.open']"
+plugins expect "Supersede"
+click "[data-id*='supersede-detail']"
+plugins expect "Or supersede with existing:"
+click "[data-id*='sup-with-decision-2']"
+plugins expect "superseded"
+plugins expect "decision-2"
+shot v04-decision-superseded
+
+# Editable Settings (config set)
+click "[data-id*='close-section-detail']"
+plugins expect "Storage v1"
+click "[data-id*='mode-settings']"
+plugins expect "projectName"
+click "[data-id*='edit-cfg-projectName']"
+plugins expect "Apply"
+click "[data-id*='config-edit-input']"
+key Backspace
+key Backspace
+type "demo"
+click "[data-id*='submit-config-edit']"
+plugins expect "Set projectName to"
+click "[data-id*='confirm-config-set']"
+focus left
+run "for i in $(seq 1 30); do backlog --project . config list | grep -q 'v04-demo' && echo CFG_OK && break; sleep 0.2; done" done
+expect "CFG_OK"
+focus right
+zoom
+wait 1500
+plugins expect "v04-demo"
+shot v04-settings

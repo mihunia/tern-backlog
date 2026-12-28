@@ -1,6 +1,7 @@
 --!strict
 
 local data = require("./backlog-data")
+local paths = require("./backlog-path")
 local input = require("./text-draft")
 
 type Task = data.Task
@@ -214,7 +215,7 @@ local function validate_doc_form(form: DocForm): (string?, string?, { string }, 
 	end
 	local rel_path = data.trim(form.path.text)
 	if rel_path ~= "" then
-		if string.sub(rel_path, 1, 1) == "/" or string.find(rel_path, "%c") or table.find(string.split(rel_path, "/"), "..") then
+		if not paths.is_safe_relative(rel_path) then
 			return nil, nil, {}, nil, false, "Path must be a relative subfolder inside backlog/docs."
 		end
 	end
