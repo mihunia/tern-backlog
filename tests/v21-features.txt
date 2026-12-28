@@ -1,0 +1,43 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init v21-ui --defaults >/dev/null && backlog milestone add -- 'Rel 1' >/dev/null && backlog task create --status='To Do' --priority=high --dod='Verify CI' --milestone=m-0 -- 'Gate task' >/dev/null && backlog task ask TASK-1 'Cache strategy?' >/dev/null && backlog task answer TASK-1 1 'Try Redis' >/dev/null && backlog doc create --content='Notes' -- 'Spec' >/dev/null && backlog decision create --status=accepted --decision='Use SQLite' -- 'DB' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Gate task"
+zoom
+
+# Move task with unchecked DoD to Done -> Finish anyway (--force)
+key m
+plugins expect "Move TASK-1 to"
+key Down
+key Down
+key Enter
+plugins expect "Finish anyway"
+shot v21-force-banner
+click "[data-id*='force-move']"
+plugins expect "100%"
+
+# Open task detail full-page -> follow-up reply -> per-answer promote
+size 1000 760
+click "[data-id*='task-TASK-1']"
+plugins expect "Try Redis"
+plugins expect "Reply"
+click "[data-id*='answer-input-1']"
+type "Use LRU instead"
+click "[data-id*='submit-answer-1']"
+plugins expect "A2:"
+plugins expect "Use LRU instead"
+shot v21-multi-answer
+click "[data-id*='promote-a-2']"
+plugins expect "decision-2"
+
+# Overview Delivery & Records cards
+click "[data-id*='controls.back']"
+size 1280 760
+plugins expect "Gate task"
+click "[data-id*='mode-overview']"
+plugins expect "Delivery"
+plugins expect "Rel 1"
+plugins expect "Records"
+plugins expect "Docs 1"
+shot v21-overview

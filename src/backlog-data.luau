@@ -37,6 +37,7 @@ export type Milestone = {
 	progress: number?,
 	isCompleted: boolean?,
 	archived: boolean?,
+	linkedMilestones: { any }?,
 }
 export type Document = {
 	id: string,
@@ -54,6 +55,7 @@ export type ReferencedBy = {
 }
 export type DocumentDetails = Document & {
 	content: string?,
+	revision: string?,
 	capabilities: { [string]: any }?,
 	referencedBy: ReferencedBy?,
 }
@@ -68,6 +70,7 @@ export type Decision = {
 }
 export type DecisionDetails = Decision & {
 	content: string?,
+	revision: string?,
 	capabilities: { [string]: any }?,
 	lineage: { supersedes: { any }? }?,
 	referencedBy: ReferencedBy?,
@@ -88,6 +91,7 @@ export type Details = {
 	updatedAt: string?,
 	ordinal: number?,
 	path: string?,
+	revision: string?,
 	archived: boolean?,
 	isReady: boolean?,
 	isBlocked: boolean?,
@@ -118,7 +122,7 @@ end
 
 local function envelope(stdout: string, kind: string): any
 	local ok, data = pcall(tern.json.decode, stdout)
-	if ok and type(data) == "table" and data.schemaVersion == 2 and data.kind == kind then
+	if ok and type(data) == "table" and (data.schemaVersion == 2 or data.schemaVersion == 3) and data.kind == kind then
 		return data
 	end
 	return nil
@@ -323,6 +327,7 @@ local function milestones(stdout: string, archived: boolean?): { Milestone }?
 			progress = entry.progress,
 			isCompleted = entry.isCompleted,
 			archived = archived == true,
+			linkedMilestones = if array(entry.linkedMilestones) then entry.linkedMilestones else nil,
 		})
 	end
 	return result
@@ -478,6 +483,15 @@ export type StatsSnapshot = {
 		acceptanceCriteria: { checked: number, total: number, percentage: number },
 		definitionOfDone: { checked: number, total: number, percentage: number },
 	},
+	delivery: {
+		milestones: { any },
+		unassignedMilestoneOpenCount: number,
+		epics: { any },
+	}?,
+	records: {
+		documents: { total: number, active: number, archived: number },
+		decisions: { total: number, active: number, archived: number, byStatus: { [string]: number } },
+	}?,
 }
 
 local function decision_details(stdout: string, id: string): DecisionDetails?
@@ -553,6 +567,27 @@ local function statistics(stdout: string): StatsSnapshot?
 	local r = if type(record.rigor) == "table" then record.rigor else {}
 	local tr = if type(record.trends) == "table" then record.trends else {}
 	local tm = if type(record.timings) == "table" then record.timings else {}
+	local dl = if type(record.delivery) == "table" then record.delivery else nil
+	local rc = if type(record.records) == "table" then record.records else nil
+	local parsed_delivery = if dl then {
+		milestones = list_field(dl.milestones),
+		unassignedMilestoneOpenCount = num(dl.unassignedMilestoneOpenCount),
+		epics = list_field(dl.epics),
+	} else nil
+	local parsed_records = nil
+	if rc then
+		local rdoc = if type(rc.documents) == "table" then rc.documents else {}
+		local rdec = if type(rc.decisions) == "table" then rc.decisions else {}
+		parsed_records = {
+			documents = { total = num(rdoc.total), active = num(rdoc.active), archived = num(rdoc.archived) },
+			decisions = {
+				total = num(rdec.total),
+				active = num(rdec.active),
+				archived = num(rdec.archived),
+				byStatus = if type(rdec.byStatus) == "table" then rdec.byStatus else {},
+			},
+		}
+	end
 	local weekly: { WeeklyPoint } = {}
 	for _, pt in list_field(tr.weeklySeries) do
 		if type(pt) == "table" and type(pt.label) == "string" then
@@ -626,6 +661,8 @@ local function statistics(stdout: string): StatsSnapshot?
 			acceptanceCriteria = pct_field(r.acceptanceCriteria),
 			definitionOfDone = pct_field(r.definitionOfDone),
 		},
+		delivery = parsed_delivery,
+		records = parsed_records,
 	}
 end
 
@@ -744,8 +781,40 @@ local function workspace_projects(stdout: string): { WorkspaceProject }?
 	return out
 end
 
+local function parse_semver(stdout: string?): (number?, number?, number?)
+	if type(stdout) ~= "string" then
+		return nil, nil, nil
+	end
+	local maj, min, pat = string.match(stdout, "(%d+)%.(%d+)%.(%d+)")
+	if not maj or not min or not pat then
+		return nil, nil, nil
+	end
+	return tonumber(maj), tonumber(min), tonumber(pat)
+end
+
+local function version_at_least(version: string?, req_maj: number, req_min: number, req_pat: number): boolean
+	local maj, min, pat = parse_semver(version)
+	if not maj or not min or not pat then
+		return false
+	end
+	if maj ~= req_maj then return maj > req_maj end
+	if min ~= req_min then return min > req_min end
+	return pat >= req_pat
+end
+
+local function supports_revision(version: string?): boolean
+	return version_at_least(version, 2, 1, 1)
+end
+
+local function supports_multi_answer(version: string?): boolean
+	return version_at_least(version, 2, 1, 0)
+end
+
 return {
 	trim = trim,
+	parse_semver = parse_semver,
+	supports_revision = supports_revision,
+	supports_multi_answer = supports_multi_answer,
 	envelope = envelope,
 	statuses = statuses,
 	statuses_array = statuses_array,

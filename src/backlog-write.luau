@@ -3,7 +3,7 @@
 local data = require("./backlog-data")
 local paths = require("./backlog-path")
 
-export type Move = { id: string, title: string, from: string, to: string }
+export type Move = { id: string, title: string, from: string, to: string, force: boolean? }
 export type Reorder = {
 	id: string,
 	title: string,
@@ -22,6 +22,7 @@ export type MilestoneOp = {
 	description: string?,
 	due_date: string?,
 	clear_due_date: boolean?,
+	link_projects: { string }?,
 	task_handling: ("clear" | "keep" | "reassign")?,
 	reassign_to: string?,
 }
@@ -57,6 +58,7 @@ export type DocOp = {
 	title: string?,
 	expected_title: string?,
 	expected_archived: boolean?,
+	expected_revision: string?,
 	path: string?,
 	labels: { string }?,
 	clear_labels: boolean?,
@@ -71,6 +73,7 @@ export type DecisionOp = {
 	expected_title: string?,
 	expected_archived: boolean?,
 	expected_status: string?,
+	expected_revision: string?,
 	status: string?,
 	context: string?,
 	decision: string?,
@@ -86,6 +89,7 @@ export type AnswerOp = {
 export type PromoteAnswerOp = {
 	id: string,
 	number: number,
+	answer_number: number?,
 }
 export type DemoteOp = {
 	id: string,
@@ -103,6 +107,7 @@ export type Request = {
 	key: string,
 	extra_keys: { string }?,
 	executable: string,
+	supports_revision: boolean?,
 	create: Create?,
 	edit: Edit?,
 	move: Move?,
@@ -326,7 +331,7 @@ local function perform(root: string, request: Request, finish: Finish)
 					if problem then
 						finish(problem)
 					else
-						-- Backlog.md also accepts free-form milestones.
+						-- Let Backlog.md validate unknown milestone values (2.1+ rejects free-form milestones).
 						done(archived_id or value)
 					end
 				end)
@@ -493,7 +498,11 @@ local function perform(root: string, request: Request, finish: Finish)
 				finish("The task changed. Check the refreshed board before moving it.", "stale-task")
 				return
 			end
-			write({ executable, "--project", ".", "task", "edit", move.id, "--status=" .. move.to }, nil)
+			local args = { executable, "--project", ".", "task", "edit", move.id, "--status=" .. move.to }
+			if move.force then
+				table.insert(args, "--force")
+			end
+			write(args, nil)
 		end)
 	end
 
@@ -599,7 +608,11 @@ local function perform(root: string, request: Request, finish: Finish)
 			end
 			local args = { executable, "--project", ".", "task", "edit", edit.id }
 			for _, option in options do table.insert(args, option) end
-			if revision then table.insert(args, "--take-over=" .. revision) end
+			if revision then
+				table.insert(args, "--take-over=" .. revision)
+			elseif request.supports_revision and type(latest.revision) == "string" and latest.revision ~= "" then
+				table.insert(args, "--revision=" .. latest.revision)
+			end
 			write(args, function() apply_follow_up(true) end)
 		end)
 	end
@@ -670,7 +683,14 @@ local function perform(root: string, request: Request, finish: Finish)
 			elseif request.promote_answer_op then
 				local op = request.promote_answer_op
 				update_task(op.id, function()
-					write({ executable, "--project", ".", "task", "promote-answer", "--", op.id, tostring(op.number) }, nil)
+					local args = { executable, "--project", ".", "task", "promote-answer" }
+					if op.answer_number and op.answer_number > 0 then
+						table.insert(args, "--answer=" .. tostring(op.answer_number))
+					end
+					table.insert(args, "--")
+					table.insert(args, op.id)
+					table.insert(args, tostring(op.number))
+					write(args, nil)
 				end)
 			elseif request.demote_op then
 				local op = request.demote_op
@@ -700,6 +720,9 @@ local function perform(root: string, request: Request, finish: Finish)
 						end
 						if op.due_date and op.due_date ~= "" then
 							table.insert(args, "--due-date=" .. op.due_date)
+						end
+						if op.link_projects and #op.link_projects > 0 then
+							table.insert(args, "--link=" .. table.concat(op.link_projects, ","))
 						end
 						table.insert(args, "--")
 						table.insert(args, op.title or "")
@@ -853,6 +876,9 @@ local function perform(root: string, request: Request, finish: Finish)
 								table.insert(args, "--label=" .. label)
 							end
 						end
+						if request.supports_revision and op.expected_revision and op.expected_revision ~= "" then
+							table.insert(args, "--revision=" .. op.expected_revision)
+						end
 						table.insert(args, "--")
 						table.insert(args, op.id or "")
 					else
@@ -903,6 +929,9 @@ local function perform(root: string, request: Request, finish: Finish)
 						if op.decision ~= nil then table.insert(args, "--decision=" .. op.decision) end
 						if op.consequences ~= nil then table.insert(args, "--consequences=" .. op.consequences) end
 						if op.alternatives ~= nil then table.insert(args, "--alternatives=" .. op.alternatives) end
+						if request.supports_revision and op.expected_revision and op.expected_revision ~= "" then
+							table.insert(args, "--revision=" .. op.expected_revision)
+						end
 						table.insert(args, "--")
 						table.insert(args, op.id or "")
 					elseif op.kind == "supersede" then

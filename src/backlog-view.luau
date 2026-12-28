@@ -44,6 +44,7 @@ export type ViewState = {
 	root: string?,
 	name: string?,
 	executable: string?,
+	cli_version: string?,
 	columns: { Column },
 	all_statuses: { string },
 	all_tasks: { Task },
@@ -113,7 +114,7 @@ export type ViewState = {
 	column: number,
 	selected: string?,
 	detail: DetailView?,
-	move_error: { id: string, message: string, sticky: boolean? }?,
+	move_error: { id: string, message: string, sticky: boolean?, retry_to: string?, can_force: boolean? }?,
 	count: number,
 	updated: string?,
 	workflow_expanded: { [string]: boolean },
@@ -730,36 +731,103 @@ local function questions_section(state: ViewState, detail: DetailView, task: Det
 			end
 			local q_date = display_task_date(if type(q.createdAt) == "string" then q.createdAt else nil, true)
 			if q_date then table.insert(meta_parts, q_date) end
-			local ans = q.answer
-			local is_answered = type(ans) == "table" and type(ans.body) == "string" and data.trim(ans.body) ~= ""
+			local ans_list: { any } = {}
+			if type(q.answers) == "table" then
+				for _, entry in q.answers do
+					if type(entry) == "table" and type(entry.body) == "string" and data.trim(entry.body) ~= "" then
+						table.insert(ans_list, entry)
+					end
+				end
+			end
+			if #ans_list == 0 and type(q.answer) == "table" and type(q.answer.body) == "string" and data.trim(q.answer.body) ~= "" then
+				table.insert(ans_list, q.answer)
+			end
+			local is_answered = #ans_list > 0
 			if is_answered then
 				answered_count += 1
-				local a_meta: { string } = {}
-				if type(ans.author) == "string" and ans.author ~= "" then table.insert(a_meta, ans.author) end
-				local a_date = display_task_date(if type(ans.createdAt) == "string" then ans.createdAt else nil, true)
-				if a_date then table.insert(a_meta, a_date) end
-				local footer_nodes: { Node } = {}
-				if #a_meta > 0 then
-					table.insert(footer_nodes, ui.node("text", { key = "a-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(a_meta, " · "), "muted") } }))
+				local card_children: { Node } = {
+					ui.node("text", { key = "q-body", spans = { ui.span("Q" .. tostring(q_num) .. " · answered  ", "muted mono"), ui.span(body_text, "strong") } }),
+					ui.node("text", { key = "q-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(meta_parts, " · "), "muted") } }),
+				}
+				local has_dec = type(q.decisionId) == "string" and q.decisionId ~= ""
+				local allow_multi = data.supports_multi_answer(state.cli_version)
+				local multi = #ans_list > 1
+				for ai, a in ans_list do
+					local a_num = if type(a.index) == "number" then a.index else ai
+					local prefix = if multi then "A" .. tostring(a_num) .. ": " else "A: "
+					if multi and not has_dec then
+						table.insert(card_children, ui.node("row", { key = "a-body-" .. tostring(ai), gap = "sm", align = "center", justify = "between" }, {
+							ui.node("text", { key = "txt", spans = { ui.span(prefix, "accent"), a.body }, grow = 1 }),
+							ui.button("Promote", {
+								key = "promote-a-" .. tostring(a_num), size = "sm", variant = "quiet", busy = pending,
+								actions = { click = "promote-answer=" .. tostring(q_num) .. "|" .. tostring(a_num) },
+								disabled = not editable or pending,
+							}),
+						}))
+					else
+						table.insert(card_children, ui.node("text", { key = "a-body-" .. tostring(ai), spans = { ui.span(prefix, "accent"), a.body } }))
+					end
+					if multi then
+						local per_meta: { string } = {}
+						if type(a.author) == "string" and a.author ~= "" then table.insert(per_meta, a.author) end
+						local per_date = display_task_date(if type(a.createdAt) == "string" then a.createdAt else nil, true)
+						if per_date then table.insert(per_meta, per_date) end
+						if #per_meta > 0 then
+							table.insert(card_children, ui.node("text", { key = "a-meta-" .. tostring(ai), role = "backlog-form-meta", spans = { ui.span(table.concat(per_meta, " · "), "muted") } }))
+						end
+					end
 				end
-				if type(q.decisionId) == "string" and q.decisionId ~= "" then
-					table.insert(footer_nodes, ui.button("↗ " .. q.decisionId, {
+				local footer_nodes: { Node } = {}
+				if not multi then
+					local ans = ans_list[1]
+					local a_meta: { string } = {}
+					if type(ans.author) == "string" and ans.author ~= "" then table.insert(a_meta, ans.author) end
+					local a_date = display_task_date(if type(ans.createdAt) == "string" then ans.createdAt else nil, true)
+					if a_date then table.insert(a_meta, a_date) end
+					if #a_meta > 0 then
+						table.insert(footer_nodes, ui.node("text", { key = "a-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(a_meta, " · "), "muted") } }))
+					end
+				end
+				if has_dec then
+					local dec_label = "↗ " .. q.decisionId .. (if multi and type(q.decisionAnswer) == "number" then " (A" .. tostring(q.decisionAnswer) .. ")" else "")
+					table.insert(footer_nodes, ui.button(dec_label, {
 						key = "open-q-dec", size = "sm", variant = "quiet", role = "backlog-dep-chip",
 						actions = { click = "open-decision=" .. q.decisionId },
 					}))
-				else
+				elseif not multi then
 					table.insert(footer_nodes, ui.button("Promote to decision", {
 						key = "promote-q", size = "sm", variant = "quiet", busy = pending,
 						actions = { click = "promote-answer=" .. tostring(q_num) },
 						disabled = not editable or pending,
 					}))
 				end
-				table.insert(rows, ui.node("col", { key = "q-" .. tostring(q_num), role = "backlog-question-card", gap = "xs" }, {
-					ui.node("text", { key = "q-body", spans = { ui.span("Q" .. tostring(q_num) .. " · answered  ", "muted mono"), ui.span(body_text, "strong") } }),
-					ui.node("text", { key = "q-meta", role = "backlog-form-meta", spans = { ui.span(table.concat(meta_parts, " · "), "muted") } }),
-					ui.node("text", { key = "a-body", spans = { ui.span("A: ", "accent"), ans.body } }),
-					ui.node("row", { key = "a-footer", gap = "sm", align = "center", wrap = true }, footer_nodes),
-				}))
+				if #footer_nodes > 0 then
+					table.insert(card_children, ui.node("row", { key = "a-footer", gap = "sm", align = "center", wrap = true }, footer_nodes))
+				end
+				if allow_multi and not is_archived then
+					local draft = (detail.answer_drafts and detail.answer_drafts[q_num]) or { text = "", cursor = 0 }
+					if detail.answer_index == q_num and detail.answer_error then
+						table.insert(card_children, ui.text(ui.span(detail.answer_error, "warning")))
+					end
+					table.insert(card_children, ui.node("row", { key = "reply-row", gap = "xs", align = "center" }, {
+						ui.node("input", {
+							key = "answer-input-" .. tostring(q_num),
+							text = draft.text, cursor = draft.cursor, anchor = draft.anchor,
+							placeholder = "Add a follow-up reply…", aria = "Reply to question " .. tostring(q_num),
+							disabled = not editable or detail.answer_saving == true,
+							grow = 1,
+							basis = 0,
+						}),
+						ui.button("Reply", {
+							key = "submit-answer-" .. tostring(q_num), size = "sm", variant = "quiet",
+							role = "backlog-answer-btn",
+							busy = detail.answer_saving == true and detail.answer_index == q_num,
+							actions = { click = "submit-answer=" .. tostring(q_num) },
+							disabled = not editable or detail.answer_saving == true,
+						}),
+					}))
+				end
+				table.insert(rows, ui.node("col", { key = "q-" .. tostring(q_num), role = "backlog-question-card", gap = "xs" }, card_children))
 			else
 				open_count += 1
 				local draft = (detail.answer_drafts and detail.answer_drafts[q_num]) or { text = "", cursor = 0 }
@@ -2502,13 +2570,21 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 		table.insert(rows, ui.text(ui.span(message, "warning")))
 	end
 	if state.move_error then
-		table.insert(rows, ui.node("row", { key = "move-error", gap = "sm", align = "center", wrap = true }, {
+		local err_children: { Node } = {
 			ui.text(ui.span(state.move_error.id .. " · " .. state.move_error.message, "warning")),
-			ui.button("Dismiss", {
-				key = "dismiss", size = "sm", variant = "quiet",
-				actions = { click = "dismiss-move-error" },
-			}),
+		}
+		if state.move_error.can_force and state.move_error.retry_to then
+			table.insert(err_children, ui.button("Finish anyway", {
+				key = "force-move", size = "sm", variant = "default",
+				title = "Allow final status with unchecked AC or Definition of Done items (--force)",
+				actions = { click = "force-move" },
+			}))
+		end
+		table.insert(err_children, ui.button("Dismiss", {
+			key = "dismiss", size = "sm", variant = "quiet",
+			actions = { click = "dismiss-move-error" },
 		}))
+		table.insert(rows, ui.node("row", { key = "move-error", gap = "sm", align = "center", wrap = true }, err_children))
 	end
 	if #state.columns == 0 then
 		return ui.col(rows)
@@ -3078,6 +3154,20 @@ local function milestone_group_view(state: ViewState, deps: Deps, group: Milesto
 			spans = { ui.span("Due " .. group.due_date, "muted") },
 		}))
 	end
+	if group.linked_milestones and #group.linked_milestones > 0 then
+		for li, lm in group.linked_milestones do
+			if type(lm) == "table" then
+				local pname = if type(lm.projectName) == "string" and lm.projectName ~= "" then lm.projectName
+					elseif type(lm.project) == "string" and lm.project ~= "" then lm.project
+					else nil
+				if pname then
+					local lt = if type(lm.total) == "number" then lm.total else 0
+					local ld = if type(lm.doneCount) == "number" then lm.doneCount else 0
+					table.insert(left, ui.badge(pname .. " " .. tostring(ld) .. "/" .. tostring(lt), "info"))
+				end
+			end
+		end
+	end
 
 	local right: { Node } = {}
 	if group.id and not group.archived and not group.freeform then
@@ -3392,6 +3482,15 @@ local function milestone_form_view(state: ViewState, deps: Deps, form: Milestone
 			aria = "Milestone due date", disabled = form.saving,
 		}),
 	}))
+	if form.mode == "add" and #(state.workspace_projects or {}) >= 2 and data.supports_multi_answer(state.cli_version) then
+		table.insert(fields, ui.node("col", { key = "field-link_projects", role = "backlog-form-section", gap = "xs" }, {
+			ui.node("text", { key = "label", role = "backlog-form-section-title", spans = { ui.span("Link workspace projects (comma-separated)", "muted") } }),
+			ui.node("input", {
+				key = "link_projects", text = form.link_projects.text, cursor = form.link_projects.cursor, anchor = form.link_projects.anchor,
+				placeholder = "e.g. web, api", aria = "Link workspace projects", disabled = form.saving,
+			}),
+		}))
+	end
 	table.insert(rows, ui.node("scroll", {
 		key = "milestone-form-fields", role = "backlog-form-fields", grow = 1, basis = 0, min = { h = 0 }, gap = "md",
 	}, fields))

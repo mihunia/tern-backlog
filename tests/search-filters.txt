@@ -1,6 +1,6 @@
 size 1280 760
 ready
-run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init filter-proj --defaults >/dev/null && backlog task create --status='To Do' --priority=high --type=task --label=net --assignee='@alice' --milestone=Init -- 'Network rebalance' >/dev/null && backlog task create --status='In Progress' --priority=low --type=enhancement --label=ui -- 'UI polish' >/dev/null && backlog task create --status='Done' --priority=high --type=bug --label=net -- 'Safe mode bug' >/dev/null && git add . && git commit -qm init" done
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init filter-proj --defaults >/dev/null && backlog milestone add -- 'Init' >/dev/null && backlog task create --status='To Do' --priority=high --type=task --label=net --assignee='@alice' --milestone=Init -- 'Network rebalance' >/dev/null && backlog task create --status='In Progress' --priority=low --type=enhancement --label=ui -- 'UI polish' >/dev/null && backlog task create --status='Done' --priority=high --type=bug --label=net -- 'Safe mode bug' >/dev/null && git add . && git commit -qm init" done
 palette "Open Backlog Board"
 key Enter
 plugins expect "1 of 3"

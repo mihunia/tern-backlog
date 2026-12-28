@@ -742,6 +742,61 @@ local function overview_view(state: any, deps: views.Deps): Node
 			ui.node("row", { key = "chips", gap = "xs", wrap = true }, extra_chips),
 		}))
 	end
+	if stats.delivery and (#stats.delivery.milestones > 0 or #stats.delivery.epics > 0) then
+		local dl_rows: { Node } = {
+			ui.node("text", { key = "heading", role = "backlog-form-section-title", spans = { ui.span("Delivery", "muted") } }),
+		}
+		for i, ms in stats.delivery.milestones do
+			if i > 8 then break end
+			if type(ms) == "table" and type(ms.title) == "string" then
+				local pct = if type(ms.progressPercentage) == "number" then math.floor(ms.progressPercentage + 0.5) else 0
+				local done_n = if type(ms.done) == "number" then ms.done else 0
+				local tot_n = if type(ms.total) == "number" then ms.total else 0
+				local prefix = if type(ms.projectName) == "string" and ms.projectName ~= "" then ms.projectName .. " · " else ""
+				local tone = if ms.isOverdue == true or ms.atRisk == true then "warning" elseif pct == 100 and tot_n > 0 then "success" else "neutral"
+				table.insert(dl_rows, ui.node("row", { key = "ms-" .. tostring(i), role = "backlog-milestone-task", gap = "sm", align = "center", justify = "between" }, {
+					ui.node("text", { key = "t", spans = { prefix .. ms.title }, truncate = "tail", grow = 1 }),
+					ui.badge(tostring(done_n) .. "/" .. tostring(tot_n) .. " · " .. tostring(pct) .. "%", tone),
+				}))
+			end
+		end
+		for i, ep in stats.delivery.epics do
+			if i > 6 then break end
+			if type(ep) == "table" and type(ep.title) == "string" then
+				local pct = if type(ep.progressPercentage) == "number" then math.floor(ep.progressPercentage + 0.5) else 0
+				local id_str = if type(ep.id) == "string" then ep.id .. " " else ""
+				table.insert(dl_rows, ui.node("row", { key = "ep-" .. tostring(i), role = "backlog-milestone-task", gap = "sm", align = "center", justify = "between" }, {
+					ui.node("text", { key = "t", spans = { ui.span(id_str, "mono muted"), ep.title }, truncate = "tail", grow = 1 }),
+					ui.badge(tostring(pct) .. "%", if pct == 100 then "success" else "neutral"),
+				}))
+			end
+		end
+		if stats.delivery.unassignedMilestoneOpenCount > 0 then
+			table.insert(dl_rows, ui.node("row", { key = "ms-none", role = "backlog-milestone-task", gap = "sm", align = "center", justify = "between" }, {
+				ui.node("text", { key = "t", spans = { ui.span("No milestone", "muted") }, grow = 1 }),
+				ui.badge(tostring(stats.delivery.unassignedMilestoneOpenCount) .. " open", "neutral"),
+			}))
+		end
+		table.insert(body, ui.node("col", { key = "delivery", role = "backlog-milestone-group", gap = "xs" }, dl_rows))
+	end
+	if stats.records then
+		local rdoc = stats.records.documents
+		local rdec = stats.records.decisions
+		local rec_chips: { Node } = {
+			ui.badge("Docs " .. tostring(rdoc.active) .. (if rdoc.archived > 0 then " (" .. tostring(rdoc.archived) .. " archived)" else ""), "info"),
+			ui.badge("Decisions " .. tostring(rdec.active) .. (if rdec.archived > 0 then " (" .. tostring(rdec.archived) .. " archived)" else ""), "neutral"),
+		}
+		for _, st_name in { "proposed", "accepted", "rejected", "superseded" } do
+			local c = rdec.byStatus[st_name]
+			if type(c) == "number" and c > 0 then
+				table.insert(rec_chips, ui.badge(st_name .. " " .. tostring(c), decision_tone(st_name)))
+			end
+		end
+		table.insert(body, ui.node("col", { key = "records", role = "backlog-milestone-group", gap = "xs" }, {
+			ui.node("text", { key = "heading", role = "backlog-form-section-title", spans = { ui.span("Records", "muted") } }),
+			ui.node("row", { key = "chips", gap = "xs", wrap = true }, rec_chips),
+		}))
+	end
 	return ui.node("col", { role = "backlog-board", grow = 1, min = { h = 0 } }, {
 		window_bar,
 		ui.node("scroll", { key = "overview-scroll", role = "backlog-milestones", grow = 1, basis = 0, min = { h = 0 }, gap = "sm" }, body),

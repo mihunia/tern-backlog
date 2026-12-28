@@ -1,7 +1,11 @@
 --!strict
 
 local function is_windows(): boolean
-	return tern.runtime ~= nil and tern.runtime.os == "windows"
+	if tern.runtime == nil or type(tern.runtime.os) ~= "string" then
+		return false
+	end
+	local os_name = string.lower(tern.runtime.os)
+	return os_name == "windows" or os_name == "win32"
 end
 
 local function is_windows_path(value: string, win: boolean?): boolean
@@ -163,33 +167,98 @@ local function check_not_symlink_command(full_path: string, win: boolean?): { st
 	return { "/bin/test", "!", "-L", full_path }
 end
 
+local function to_windows_native(path: string): string
+	local out = string.gsub(path, "\r?\n$", "")
+	out = string.gsub(out, "/", "\\")
+	local drive, rest = string.match(out, "^([A-Za-z]):\\(.*)$")
+	if drive then
+		return string.upper(drive) .. ":\\" .. rest
+	end
+	return out
+end
+
+local function is_windows_exec_path(value: string, checkout_dir: string?): boolean
+	local trimmed = string.gsub(value, "^%s*(.-)%s*$", "%1")
+	if not is_absolute(trimmed, true) then
+		return false
+	end
+	local lower = string.lower(trimmed)
+	if not (string.sub(lower, -4) == ".exe" or string.sub(lower, -4) == ".cmd" or string.sub(lower, -4) == ".bat") then
+		return false
+	end
+	if checkout_dir and checkout_dir ~= "" and is_inside(checkout_dir, trimmed, true) then
+		return false
+	end
+	return true
+end
+
+local function parse_where_output(stdout: string, checkout_dir: string?): { string }
+	local out: { string } = {}
+	for _, raw in string.split(string.gsub(stdout, "\r\n", "\n"), "\n") do
+		local line = string.gsub(raw, "^%s*(.-)%s*$", "%1")
+		if is_windows_exec_path(line, checkout_dir) then
+			table.insert(out, to_windows_native(line))
+		end
+	end
+	return out
+end
+
 local function windows_candidates(getenv: (string) -> string?): { string }
 	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function add_dir(dir: string?)
+		if not dir or dir == "" then
+			return
+		end
+		local trimmed = string.gsub(dir, "^%s*(.-)%s*$", "%1")
+		trimmed = string.gsub(trimmed, '^"(.*)"$', "%1")
+		if trimmed == "" or not is_windows_path(trimmed, true) then
+			return
+		end
+		for _, name in { "backlog.exe", "backlog.cmd", "backlog.bat" } do
+			local p = to_windows_native(join(trimmed, name, true))
+			local key = string.lower(p)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(out, p)
+			end
+		end
+	end
 	local appdata = getenv("APPDATA")
 	if appdata and appdata ~= "" then
-		table.insert(out, join(appdata, "npm/backlog.exe", true))
-		table.insert(out, join(appdata, "npm/backlog.cmd", true))
+		add_dir(join(appdata, "npm", true))
 	end
 	local userprofile = getenv("USERPROFILE")
 	if userprofile and userprofile ~= "" then
-		table.insert(out, join(userprofile, ".bun/bin/backlog.exe", true))
-		table.insert(out, join(userprofile, ".bun/bin/backlog.cmd", true))
-		table.insert(out, join(userprofile, "scoop/shims/backlog.exe", true))
-		table.insert(out, join(userprofile, "scoop/shims/backlog.cmd", true))
+		add_dir(join(userprofile, ".bun/bin", true))
+		add_dir(join(userprofile, "scoop/shims", true))
+		add_dir(join(userprofile, ".volta/bin", true))
+		add_dir(join(userprofile, ".yarn/bin", true))
 	end
 	local localappdata = getenv("LOCALAPPDATA")
 	if localappdata and localappdata ~= "" then
-		table.insert(out, join(localappdata, "Microsoft/WinGet/Links/backlog.exe", true))
+		add_dir(join(localappdata, "Microsoft/WinGet/Links", true))
+		add_dir(join(localappdata, "pnpm", true))
+		add_dir(join(localappdata, "Yarn/bin", true))
 	end
-	local path_env = getenv("PATH") or getenv("Path")
+	add_dir(getenv("PNPM_HOME"))
+	local volta = getenv("VOLTA_HOME")
+	if volta and volta ~= "" then
+		add_dir(join(volta, "bin", true))
+	end
+	add_dir(getenv("NVM_SYMLINK"))
+	local choco = getenv("ChocolateyInstall")
+	if choco and choco ~= "" then
+		add_dir(join(choco, "bin", true))
+	end
+	local progfiles = getenv("ProgramFiles")
+	if progfiles and progfiles ~= "" then
+		add_dir(join(progfiles, "nodejs", true))
+	end
+	local path_env = getenv("PATH") or getenv("Path") or getenv("path")
 	if path_env and path_env ~= "" then
 		for _, entry in string.split(path_env, ";") do
-			local trimmed = string.gsub(entry, "^%s*(.-)%s*$", "%1")
-			trimmed = string.gsub(trimmed, '^"(.*)"$', "%1")
-			if trimmed ~= "" and is_windows_path(trimmed, true) then
-				table.insert(out, join(trimmed, "backlog.exe", true))
-				table.insert(out, join(trimmed, "backlog.cmd", true))
-			end
+			add_dir(entry)
 		end
 	end
 	return out
@@ -201,6 +270,9 @@ return {
 	is_absolute = is_absolute,
 	normalize = normalize,
 	normalize_rel = normalize_rel,
+	to_windows_native = to_windows_native,
+	is_windows_exec_path = is_windows_exec_path,
+	parse_where_output = parse_where_output,
 	is_safe_relative = is_safe_relative,
 	same_path = same_path,
 	is_inside = is_inside,

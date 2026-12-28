@@ -17,6 +17,7 @@ export type MilestoneGroup = {
 	is_completed: boolean,
 	archived: boolean,
 	freeform: boolean,
+	linked_milestones: { any }?,
 	tasks: { Task },
 }
 
@@ -28,7 +29,8 @@ export type MilestoneForm = {
 	title: input.Draft,
 	description: input.Draft,
 	due_date: input.Draft,
-	focused: "title" | "description" | "due_date",
+	link_projects: input.Draft,
+	focused: "title" | "description" | "due_date" | "link_projects",
 	saving: boolean,
 	error: string?,
 }
@@ -199,6 +201,7 @@ local function group_tasks(
 				is_completed = ms.isCompleted == true or (resolved_total > 0 and resolved_done == resolved_total),
 				archived = false,
 				freeform = false,
+				linked_milestones = ms.linkedMilestones,
 				tasks = visible,
 			})
 		end
@@ -299,6 +302,7 @@ local function new_form(mode: "add" | "rename", existing: Milestone?): Milestone
 		title = make_draft(title),
 		description = make_draft(""),
 		due_date = make_draft(due),
+		link_projects = make_draft(""),
 		focused = "title",
 		saving = false,
 		error = nil,
@@ -325,21 +329,40 @@ local function valid_due_date(value: string): boolean
 	return day <= days_in_month[month]
 end
 
-local function validate_form(form: MilestoneForm): (string?, string?, string?, boolean, string?)
+local function parse_link_projects(raw: string): { string }
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	for _, part in string.split(raw, ",") do
+		local trimmed = data.trim(part)
+		local key = string.lower(trimmed)
+		if trimmed ~= "" and not seen[key] then
+			seen[key] = true
+			table.insert(out, trimmed)
+		end
+	end
+	return out
+end
+
+local function validate_form(form: MilestoneForm): (string?, string?, string?, boolean, string?, { string }?)
 	local title = data.trim(form.title.text)
 	if title == "" then
-		return nil, nil, nil, false, "Enter a milestone title."
+		return nil, nil, nil, false, "Enter a milestone title.", nil
 	end
 	if string.find(title, "%c") then
-		return nil, nil, nil, false, "Milestone title cannot contain control characters."
+		return nil, nil, nil, false, "Milestone title cannot contain control characters.", nil
 	end
 	local description = data.trim(form.description.text)
 	local due_date = data.trim(form.due_date.text)
 	if not valid_due_date(due_date) then
-		return nil, nil, nil, false, "Due date must use YYYY-MM-DD."
+		return nil, nil, nil, false, "Due date must use YYYY-MM-DD.", nil
 	end
+	local link_raw = if form.link_projects then form.link_projects.text else ""
+	if string.find(link_raw, "%c") then
+		return nil, nil, nil, false, "Linked projects cannot contain control characters.", nil
+	end
+	local links = if form.mode == "add" then parse_link_projects(link_raw) else {}
 	local clear_due = form.mode == "rename" and due_date == "" and (form.original_due_date or "") ~= ""
-	return title, (if description ~= "" then description else nil), (if due_date ~= "" then due_date else nil), clear_due, nil
+	return title, (if description ~= "" then description else nil), (if due_date ~= "" then due_date else nil), clear_due, nil, (if #links > 0 then links else nil)
 end
 
 return {

@@ -4,7 +4,8 @@ local function is_absolute_path(value: any): boolean
 	if type(value) ~= "string" or value == "" or string.find(value, "%c") then
 		return false
 	end
-	if tern.runtime ~= nil and tern.runtime.os == "windows" then
+	local os_name = if tern.runtime ~= nil and type(tern.runtime.os) == "string" then string.lower(tern.runtime.os) else ""
+	if os_name == "windows" or os_name == "win32" then
 		return string.match(value, "^[A-Za-z]:[\\/]") ~= nil
 			or string.match(value, "^\\\\%?\\[A-Za-z]:[\\/]") ~= nil
 			or string.match(value, "^\\\\[^\\]+\\[^\\]+") ~= nil

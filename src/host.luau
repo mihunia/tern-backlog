@@ -37,6 +37,7 @@ type State = {
 	root: string?,
 	name: string?,
 	executable: string?,
+	cli_version: string?,
 	columns: { Column },
 	locations: { [string]: Location },
 	all_statuses: { string },
@@ -124,7 +125,7 @@ type State = {
 	detail: DetailView?,
 	form: TaskForm?,
 	picker: MovePicker?,
-	move_error: { id: string, message: string, sticky: boolean? }?,
+	move_error: { id: string, message: string, sticky: boolean?, retry_to: string?, can_force: boolean? }?,
 	read_revision: number,
 	count: number,
 	updated: string?,
@@ -143,6 +144,7 @@ type State = {
 local ui = tern.ui
 local boards: { [string]: { [State]: BlockCx } } = {}
 local running: { [number]: State } = {}
+local cli_versions: { [string]: string } = {}
 local TIMEOUT_MS = 10000
 local POLL_MS = 10000
 local INSTALL_LOCATIONS = {
@@ -326,8 +328,13 @@ local function replace_snapshot(
 	state.milestone_labels = milestones.label_map(active_milestones, archived_milestones)
 	rebuild_columns(state)
 	state.updated = os.date("%H:%M:%S") :: string
-	if state.move_error and not state.move_error.sticky then
-		if not find_task(tasks, state.move_error.id) then
+	if state.move_error then
+		local existing = find_task(tasks, state.move_error.id)
+		if state.move_error.can_force then
+			if not existing or (state.move_error.retry_to and string.lower(existing.status) == string.lower(state.move_error.retry_to)) then
+				state.move_error = nil
+			end
+		elseif not state.move_error.sticky and not existing then
 			state.move_error = nil
 		end
 	end
@@ -567,6 +574,22 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 				schedule_poll(state, cx)
 			end
 			if first_bind then
+				local cached_ver = cli_versions[executable]
+				if cached_ver then
+					state.cli_version = cached_ver
+				else
+					pcall(tern.process.run, { executable, "--version" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+						if not is_live(state) or not valid() then return end
+						if not result.timed_out and result.status == 0 then
+							local ver = data.trim(result.stdout)
+							if ver ~= "" then
+								cli_versions[executable] = ver
+								state.cli_version = ver
+								cx:render()
+							end
+						end
+					end)
+				end
 				pcall(tern.process.run, { executable, "--project", ".", "workspace", "list", "--json" }, { cwd = root, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
 					if not is_live(state) or not valid() then return end
 					if not result.timed_out and result.status == 0 then
@@ -581,6 +604,57 @@ local function load(state: State, cx: BlockCx, directory: string, executable: st
 			load_snapshot(state, cx, root, executable, valid, data.statuses_array(scope.statuses), background, had_error)
 		end, nil, valid)
 	end, nil, valid)
+end
+
+local function discover_windows_executable(
+	state: State,
+	cx: BlockCx,
+	directory: string,
+	saved_root: string?
+)
+	local sysroot = tern.getenv("SystemRoot")
+	local probe_cwd = if sysroot and paths.is_windows_path(sysroot, true) then sysroot else "C:\\Windows"
+	local function fail_missing(detail: string?)
+		if not is_live(state) then
+			return
+		end
+		local os_name = if tern.runtime and type(tern.runtime.os) == "string" then tern.runtime.os else "unknown"
+		local suffix = " (os=" .. os_name .. (if detail and detail ~= "" then ", " .. detail else "") .. ")"
+		state.loading = false
+		state.error = "Backlog.md executable not found. " .. CLI_SETUP .. suffix
+		cx:render()
+	end
+	local ok, err = pcall(tern.process.run, { "where.exe", "backlog" }, { cwd = probe_cwd, timeout_ms = TIMEOUT_MS }, function(result: ProcessResult)
+		if not is_live(state) then
+			return
+		end
+		if not result.timed_out and result.status == 0 then
+			local found = paths.parse_where_output(result.stdout, directory)
+			local chosen: string? = nil
+			for _, candidate in found do
+				if tern.fs.exists(candidate) then
+					chosen = candidate
+					break
+				end
+			end
+			if not chosen and #found > 0 then
+				chosen = found[1]
+			end
+			if chosen then
+				state.executable = chosen
+				load(state, cx, directory, chosen, saved_root)
+				return
+			end
+			local raw = data.trim(result.stdout)
+			fail_missing(if raw ~= "" then "where returned: " .. string.sub(raw, 1, 160) else "where returned no usable executable")
+		else
+			local diag = data.trim(if data.trim(result.stderr) ~= "" then result.stderr else result.stdout)
+			fail_missing(if result.timed_out then "where.exe timed out" elseif diag ~= "" then "where.exe: " .. string.sub(diag, 1, 160) else "where.exe exit " .. tostring(result.status))
+		end
+	end)
+	if not ok then
+		fail_missing("where.exe spawn failed: " .. tostring(err))
+	end
 end
 
 local function select_row(state: State, column: number, row: number)
@@ -1112,6 +1186,7 @@ local function submit_form(state: State, cx: BlockCx)
 	} else {
 		key = form.id :: string,
 		executable = executable,
+		supports_revision = data.supports_revision(state.cli_version),
 		edit = {
 			id = form.id :: string,
 			milestone = if milestone_changed and milestone ~= "" then milestone else nil,
@@ -1217,7 +1292,7 @@ local function submit_reorder(state: State, id: string, status: string, anchor_i
 	render_checkout(root)
 end
 
-local function submit_move(state: State, id: string, destination: string)
+local function submit_move(state: State, id: string, destination: string, force: boolean?)
 	local root, executable, location = state.root, state.executable, state.locations[id]
 	if not root or not executable or not location or not can_write(state) or writes.pending(root, id) then
 		return
@@ -1242,11 +1317,18 @@ local function submit_move(state: State, id: string, destination: string)
 	end
 	writes.enqueue(root, {
 		key = id, executable = executable,
-		move = { id = id, title = from.tasks[location.row].title, from = from.label, to = target.label },
+		move = { id = id, title = from.tasks[location.row].title, from = from.label, to = target.label, force = force == true },
 		finish = function(message)
 			if message then
+				local can_force = not force and string.find(string.lower(message), "use --force", 1, true) ~= nil
 				for live in boards[root] or {} do
-					live.move_error = { id = id, message = message }
+					live.move_error = {
+						id = id,
+						message = message,
+						sticky = can_force or nil,
+						retry_to = if can_force then target.label else nil,
+						can_force = can_force or nil,
+					}
 				end
 				render_checkout(root)
 			end
@@ -1410,7 +1492,7 @@ local function submit_milestone_form(state: State, cx: BlockCx)
 	if not form or form.saving or not root or not executable or not can_write(state) then
 		return
 	end
-	local title, description, due_date, clear_due, err = milestones.validate_form(form)
+	local title, description, due_date, clear_due, err, link_projects = milestones.validate_form(form)
 	if err or not title then
 		form.error = err or "Invalid milestone."
 		return
@@ -1431,6 +1513,7 @@ local function submit_milestone_form(state: State, cx: BlockCx)
 		title = title,
 		description = description,
 		due_date = due_date,
+		link_projects = if data.supports_multi_answer(state.cli_version) then link_projects else nil,
 	} else {
 		kind = "rename",
 		id = form.id,
@@ -1719,6 +1802,7 @@ local function submit_doc_form(state: State, cx: BlockCx)
 		title = title,
 		expected_title = form.original_title,
 		expected_archived = false,
+		expected_revision = form.expected_revision,
 		labels = labels,
 		clear_labels = #labels == 0 and (form.original_labels or "") ~= "",
 		content = content,
@@ -1727,6 +1811,7 @@ local function submit_doc_form(state: State, cx: BlockCx)
 	local accepted = writes.enqueue(root, {
 		key = "doc:" .. (form.id or ("new:" .. title)),
 		executable = executable,
+		supports_revision = data.supports_revision(state.cli_version),
 		doc_op = op,
 		finish = function(message)
 			if is_live(state) and state.doc_form == form then
@@ -1778,6 +1863,7 @@ local function submit_decision_form(state: State, cx: BlockCx)
 		title = title,
 		expected_title = form.original_title,
 		expected_archived = false,
+		expected_revision = form.expected_revision,
 		context = ctx_text,
 		decision = dec_text,
 		consequences = cons_text,
@@ -1786,6 +1872,7 @@ local function submit_decision_form(state: State, cx: BlockCx)
 	local accepted = writes.enqueue(root, {
 		key = "decision:" .. (form.id or ("new:" .. title)),
 		executable = executable,
+		supports_revision = data.supports_revision(state.cli_version),
 		decision_op = op,
 		finish = function(message)
 			if is_live(state) and state.decision_form == form then
@@ -1946,7 +2033,7 @@ local function submit_ask(state: State, cx: BlockCx)
 	end
 end
 
-local function submit_promote_answer(state: State, cx: BlockCx, q_num: number)
+local function submit_promote_answer(state: State, cx: BlockCx, q_num: number, a_num: number?)
 	local detail, root, executable = state.detail, state.root, state.executable
 	if not detail or not root or not executable or not can_write(state) then
 		return
@@ -1955,7 +2042,7 @@ local function submit_promote_answer(state: State, cx: BlockCx, q_num: number)
 	local accepted = writes.enqueue(root, {
 		key = id,
 		executable = executable,
-		promote_answer_op = { id = id, number = q_num },
+		promote_answer_op = { id = id, number = q_num, answer_number = a_num },
 		finish = function(message)
 			if is_live(state) and state.detail == detail then
 				if message then
@@ -2452,8 +2539,19 @@ local board: BlockDef<State> = {
 		end
 		state.directory = directory
 
+		local configured = tern.getenv("BACKLOG_BOARD_EXECUTABLE")
 		local executable = resolve_executable()
 		if not executable then
+			if configured and configured ~= "" then
+				local reason = if not absolute(configured) then "must be an absolute path" else "file not found"
+				state.error = "BACKLOG_BOARD_EXECUTABLE (" .. configured .. ") " .. reason .. ". " .. CLI_SETUP
+				return state
+			end
+			if paths.is_windows() then
+				state.loading = true
+				discover_windows_executable(state, cx, directory, saved_root)
+				return state
+			end
 			state.error = "Backlog.md executable not found. " .. CLI_SETUP
 			return state
 		end
@@ -2599,6 +2697,7 @@ local board: BlockDef<State> = {
 			else
 				local draft = if m_form.focused == "title" then m_form.title
 					elseif m_form.focused == "description" then m_form.description
+					elseif m_form.focused == "link_projects" then m_form.link_projects
 					else m_form.due_date
 				return input.key(draft, key, m_form.focused == "description")
 			end
@@ -2993,6 +3092,7 @@ local board: BlockDef<State> = {
 			local draft = if field_key == "title" then m_form.title
 				elseif field_key == "description" then m_form.description
 				elseif field_key == "due_date" then m_form.due_date
+				elseif field_key == "link_projects" then m_form.link_projects
 				else nil
 			if ev.ev == "edit" and draft and not m_form.saving then
 				m_form.focused = field_key :: any
@@ -3325,9 +3425,18 @@ local board: BlockDef<State> = {
 			elseif ev.act == "submit-ask" then
 				submit_ask(state, cx)
 			elseif ev.act == "promote-answer" and state.detail and type(ev.value) == "string" then
-				local q_num = tonumber(ev.value)
-				if q_num then
-					submit_promote_answer(state, cx, q_num)
+				local sep = string.find(ev.value, "|", 1, true)
+				if sep then
+					local q_num = tonumber(string.sub(ev.value, 1, sep - 1))
+					local a_num = tonumber(string.sub(ev.value, sep + 1))
+					if q_num and a_num then
+						submit_promote_answer(state, cx, q_num, a_num)
+					end
+				else
+					local q_num = tonumber(ev.value)
+					if q_num then
+						submit_promote_answer(state, cx, q_num, nil)
+					end
 				end
 			elseif ev.act == "prompt-delete" and state.detail and state.detail.data then
 				local final_status = state.all_statuses[#state.all_statuses]
@@ -3968,6 +4077,8 @@ local board: BlockDef<State> = {
 				end
 			elseif ev.act == "refresh" and not state.detail then
 				refresh(state, cx)
+			elseif ev.act == "force-move" and state.move_error and state.move_error.can_force and state.move_error.retry_to then
+				submit_move(state, state.move_error.id, state.move_error.retry_to, true)
 			elseif ev.act == "dismiss-move-error" then
 				state.move_error = nil
 			elseif ev.act == "retry-detail" and state.detail then

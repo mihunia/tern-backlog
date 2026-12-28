@@ -16,7 +16,7 @@ git commit -qm "init"
 # 1. Statistics schema includes scope.statuses and project path.
 backlog --project . statistics --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "statistics") throw new Error("unexpected envelope");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "statistics") throw new Error("unexpected envelope");
   if (!Array.isArray(d.scope.statuses) || d.scope.statuses.length === 0) throw new Error("missing scope.statuses");
   if (d.scope.kind !== "project" || d.scope.id !== ".") throw new Error("unexpected scope");
 '
@@ -26,12 +26,12 @@ TITLE='--leading-dash "quotes" $HOME 日本語'
 backlog --project . task create --status="To Do" --ac="First check" --ac="Second check" -- "$TITLE" >/dev/null
 ID="$(backlog --project . task list --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "task-list" || d.tasks.length !== 1) throw new Error("unexpected task-list");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "task-list" || d.tasks.length !== 1) throw new Error("unexpected task-list");
   console.log(d.tasks[0].id);
 ')"
 backlog --project . task view "$ID" --json | EXPECTED="$TITLE" node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "task-view") throw new Error("unexpected task-view");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "task-view") throw new Error("unexpected task-view");
   if (d.task.title !== process.env.EXPECTED) throw new Error("title mismatch: " + d.task.title);
 '
 
@@ -158,7 +158,7 @@ cd "$TMP/repo"
 backlog --project . milestone add --description="Scope" --due-date="2026-07-01" -- "Release 1.0" >/dev/null
 backlog --project . milestone list --show-completed --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "milestone-list" || d.milestones.length !== 1) throw new Error("unexpected milestone list");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "milestone-list" || d.milestones.length !== 1) throw new Error("unexpected milestone list");
   if (d.milestones[0].id !== "m-0" || d.milestones[0].dueDate !== "2026-07-01") throw new Error("unexpected milestone entry");
 '
 backlog --project . milestone rename --clear-due-date -- "m-0" "Release 1.1" >/dev/null
@@ -188,7 +188,7 @@ backlog --project . milestone delete -- "m-0" >/dev/null
 backlog --project . draft create --description="Sketch" --label=idea --assignee=@alice -- "Draft idea" >/dev/null
 DRAFT_ID="$(backlog --project . draft list --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "draft-list" || d.drafts.length !== 1) throw new Error("unexpected draft list");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "draft-list" || d.drafts.length !== 1) throw new Error("unexpected draft list");
   console.log(d.drafts[0].id);
 ')"
 backlog --project . draft archive -- "$DRAFT_ID" >/dev/null
@@ -212,13 +212,13 @@ backlog --project . draft delete -- "$DEL_DRAFT_ID" >/dev/null
 backlog --project . doc create --path=guides --label=onboarding --content="# Start" -- "Getting Started" >/dev/null
 DOC_ID="$(backlog --project . doc list --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "document-list" || d.documents.length !== 1) throw new Error("unexpected doc list");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "document-list" || d.documents.length !== 1) throw new Error("unexpected doc list");
   console.log(d.documents[0].id);
 ')"
 backlog --project . doc edit --title="Quick Start" --content="# Updated" --label=guide -- "$DOC_ID" >/dev/null
 backlog --project . doc view "$DOC_ID" --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "document-view") throw new Error("unexpected doc view");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "document-view") throw new Error("unexpected doc view");
   if (d.document.title !== "Quick Start" || !d.document.content.includes("Updated")) throw new Error("doc edit failed: " + JSON.stringify(d.document));
 '
 backlog --project . doc edit --clear-labels --clear-content -- "$DOC_ID" >/dev/null
@@ -238,13 +238,13 @@ backlog --project . doc delete -- "$DOC_ID" >/dev/null
 backlog --project . decision create --status=proposed --context="Need DB" --decision="Use SQLite" --consequences="Simple ops" -- "Storage Engine" >/dev/null
 DEC_ID="$(backlog --project . decision list --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "decision-list" || d.decisions.length !== 1) throw new Error("unexpected decision list");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "decision-list" || d.decisions.length !== 1) throw new Error("unexpected decision list");
   console.log(d.decisions[0].id);
 ')"
 backlog --project . decision edit --title="Local Storage" --alternatives="Postgres" -- "$DEC_ID" >/dev/null
 backlog --project . decision view "$DEC_ID" --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "decision-view") throw new Error("unexpected decision view");
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "decision-view") throw new Error("unexpected decision view");
   if (d.decision.title !== "Local Storage" || !d.decision.content.includes("SECTION:ALTERNATIVES:BEGIN")) throw new Error("decision edit failed: " + JSON.stringify(d.decision));
 '
 backlog --project . decision accept -- "$DEC_ID" >/dev/null
@@ -276,11 +276,12 @@ backlog --project . task answer --author=@tester -- "$Q_ID" 1 "Use LRU" >/dev/nu
 backlog --project . task promote-answer -- "$Q_ID" 1 >/dev/null
 backlog --project . task view "$Q_ID" --json | node -e '
   const q = JSON.parse(require("fs").readFileSync(0, "utf8")).task.questions[0];
-  if (!q.answer || q.answer.body !== "Use LRU" || !q.decisionId) throw new Error("answer/promote failed: " + JSON.stringify(q));
+  const ans = Array.isArray(q.answers) ? q.answers[0] : q.answer;
+  if (!ans || ans.body !== "Use LRU" || !q.decisionId) throw new Error("answer/promote failed: " + JSON.stringify(q));
 '
 backlog --project . search "LRU" --type=decision --json | node -e '
   const d = JSON.parse(require("fs").readFileSync(0, "utf8"));
-  if (d.schemaVersion !== 2 || d.kind !== "search" || d.results.length < 1 || d.results[0].type !== "decision") throw new Error("search failed: " + JSON.stringify(d));
+  if ((d.schemaVersion !== 2 && d.schemaVersion !== 3) || d.kind !== "search" || d.results.length < 1 || d.results[0].type !== "decision") throw new Error("search failed: " + JSON.stringify(d));
 '
 backlog --project . task demote -- "$Q_ID" >/dev/null
 backlog --project . draft list --json | node -e '

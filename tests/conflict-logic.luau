@@ -768,10 +768,13 @@ do
 		return nil
 	end
 	local cands = paths.windows_candidates(fake_env)
-	assert(table.find(cands, "c:/Users/z/AppData/Roaming/npm/backlog.cmd") ~= nil)
-	assert(table.find(cands, "c:/Program Files/nodejs/backlog.cmd") ~= nil, "strips quotes and reads Path")
-	assert(table.find(cands, "d:/tools/backlog.cmd") ~= nil)
+	assert(table.find(cands, "C:\\Users\\z\\AppData\\Roaming\\npm\\backlog.cmd") ~= nil)
+	assert(table.find(cands, "C:\\Program Files\\nodejs\\backlog.cmd") ~= nil, "strips quotes and reads Path")
+	assert(table.find(cands, "D:\\tools\\backlog.bat") ~= nil)
 	assert(table.find(cands, "/usr/local/bin/backlog.exe") == nil, "ignores POSIX entries in Windows PATH")
+
+	local parsed_where = paths.parse_where_output("C:\\repo\\backlog.exe\r\nC:\\Users\\z\\AppData\\Roaming\\npm\\backlog\r\nC:\\Users\\z\\AppData\\Roaming\\npm\\backlog.cmd\r\n", "C:\\repo")
+	assert(#parsed_where == 1 and parsed_where[1] == "C:\\Users\\z\\AppData\\Roaming\\npm\\backlog.cmd", "skips repo-local and extensionless shims")
 end
 
 do
@@ -844,6 +847,53 @@ do
 		},
 	}))
 	assert(ws2 and #ws2 == 2 and ws2[1].taskCount == 3 and ws2[2].taskCount == 5, "openTasks fallback with taskCount precedence")
+
+	assert(data.envelope('{"schemaVersion":3,"kind":"statistics"}', "statistics") ~= nil, "accepts schemaVersion 3")
+	assert(data.envelope('{"schemaVersion":2,"kind":"statistics"}', "statistics") ~= nil, "accepts schemaVersion 2")
+	assert(data.envelope('{"schemaVersion":1,"kind":"statistics"}', "statistics") == nil, "rejects schemaVersion 1")
+	assert(data.envelope('{"schemaVersion":99,"kind":"statistics"}', "statistics") == nil, "rejects unknown schemaVersion")
+
+	assert(data.supports_revision("2.1.1") == true)
+	assert(data.supports_revision("2.1.0") == false)
+	assert(data.supports_revision("2.0.6") == false)
+	assert(data.supports_revision("3.0.0") == true)
+	assert(data.supports_revision(nil) == false)
+	assert(data.supports_multi_answer("2.1.0") == true)
+	assert(data.supports_multi_answer("2.1.1") == true)
+	assert(data.supports_multi_answer("2.0.6") == false)
+
+	local st3 = data.statistics(tern.json.encode({
+		schemaVersion = 3,
+		kind = "statistics",
+		summary = { totalTasks = 1 },
+		delivery = {
+			milestones = { { id = "m-0", title = "Rel 1", total = 2, done = 1, progressPercentage = 50 } },
+			unassignedMilestoneOpenCount = 1,
+			epics = { { id = "TASK-1", title = "Epic", progressPercentage = 50 } },
+		},
+		records = {
+			documents = { total = 2, active = 1, archived = 1 },
+			decisions = { total = 3, active = 2, archived = 1, byStatus = { accepted = 2 } },
+		},
+	}))
+	assert(st3 and st3.delivery and #st3.delivery.milestones == 1 and #st3.delivery.epics == 1)
+	assert(st3 and st3.records and st3.records.documents.active == 1 and st3.records.decisions.byStatus.accepted == 2)
+
+	local linked_ms = data.milestones(tern.json.encode({
+		schemaVersion = 3,
+		kind = "milestone-list",
+		milestones = {
+			{ id = "m-0", title = "Rel 1", linkedMilestones = { { project = "api", projectName = "API", total = 3, doneCount = 1 } } },
+		},
+	}), false)
+	assert(linked_ms and #linked_ms == 1 and linked_ms[1].linkedMilestones and #linked_ms[1].linkedMilestones == 1)
+
+	local ms_mod = require("../src/backlog-milestone")
+	local mf = ms_mod.new_form("add")
+	mf.title = { text = "Release 2", cursor = 9 }
+	mf.link_projects = { text = " web, api, WEB ", cursor = 15 }
+	local mt, _, _, _, merr, mlinks = ms_mod.validate_form(mf)
+	assert(mt == "Release 2" and merr == nil and mlinks and #mlinks == 2 and mlinks[1] == "web" and mlinks[2] == "api")
 end
 
 return true
