@@ -30,7 +30,8 @@ export type MilestoneForm = {
 	description: input.Draft,
 	due_date: input.Draft,
 	link_projects: input.Draft,
-	focused: "title" | "description" | "due_date" | "link_projects",
+	focused: "title" | "description" | "due_date" | "link_projects" | "",
+	date_picker: { year: number, month: number }?,
 	saving: boolean,
 	error: string?,
 }

@@ -1,7 +1,7 @@
 schema = 1
 id = "backlog"
 name = "Backlog Board"
-version = "0.5.0"
+version = "0.6.0"
 description = "Open a native Backlog.md pane with Overview, Tasks (List, Board, Lanes, Flow, Calendar), Milestones, Drafts, Docs, Decisions, Global Search, and Settings."
 host = "src/host.luau"
 window = "src/window.luau"

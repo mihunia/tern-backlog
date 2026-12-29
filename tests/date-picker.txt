@@ -1,0 +1,53 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init dp-ui --defaults >/dev/null && backlog task create --status='To Do' --due-date='2027-01-15' -- 'Seed task' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Seed task"
+key Enter
+plugins expect "Properties"
+key e
+plugins expect "Save changes"
+
+# Open task due date picker
+click "[data-id*='field-dueDate'] [data-role='backlog-dp-trigger']"
+expect-node "[data-role='backlog-dp-popover']"
+plugins expect "January 2027"
+shot dp-task-open
+
+# Navigate to next month
+click "[data-role='backlog-dp-popover'] [data-id$='next']"
+plugins expect "February 2027"
+shot dp-task-feb
+
+# Pick Feb 10
+click "[data-role='backlog-dp-popover'] [data-id*='w-2.d-3']"
+plugins expect "2027-02-10"
+wait 200
+shot dp-task-picked
+
+# Re-open and click Clear
+click "[data-id*='field-dueDate'] [data-role='backlog-dp-trigger']"
+expect-node "[data-role='backlog-dp-popover']"
+click "[data-role='backlog-dp-popover'] [data-id$='clear']"
+wait 400
+shot dp-task-cleared
+
+# Open and close with Escape (form stays open)
+click "[data-id*='field-dueDate'] [data-role='backlog-dp-trigger']"
+expect-node "[data-role='backlog-dp-popover']"
+key Escape
+plugins expect "Save changes"
+
+# Open milestone form and test date picker there too
+click "[data-id*='cancel-form']"
+plugins expect "Back to board"
+click "[data-id*='back']"
+plugins expect "Seed task"
+click "[data-id*='mode-milestones']"
+plugins expect "Milestones"
+key n
+plugins expect "New milestone"
+click "[data-id*='field-due_date'] [data-role='backlog-dp-trigger']"
+expect-node "[data-role='backlog-dp-popover']"
+shot dp-milestone-open

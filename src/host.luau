@@ -993,6 +993,102 @@ local function select_key(form: TaskForm, key: Key): boolean
 	return false
 end
 
+local function form_suggest_sources(state: State, form: TaskForm): forms.SuggestSources
+	return forms.make_suggest_sources(
+		state.filter_options.labels,
+		state.filter_options.assignees,
+		state.milestones,
+		state.all_tasks,
+		state.completed_tasks,
+		form.id
+	)
+end
+
+local function dp_initial_month(value: string): { year: number, month: number }
+	local y, m = calendar.parse_ymd(value)
+	if y and m then
+		return { year = y, month = m }
+	end
+	local now = os.date("*t") :: any
+	return { year = now.year, month = now.month }
+end
+
+local function handle_dp_action(
+	act: string,
+	prefix: string,
+	current: { year: number, month: number }?,
+	draft: input.Draft
+): (boolean, { year: number, month: number }?)
+	if act == prefix .. "-toggle" then
+		if current then
+			return true, nil
+		end
+		return true, dp_initial_month(draft.text)
+	elseif act == prefix .. "-prev" and current then
+		local ny, nm = calendar.shift_month(current.year, current.month, -1)
+		return true, { year = ny, month = nm }
+	elseif act == prefix .. "-next" and current then
+		local ny, nm = calendar.shift_month(current.year, current.month, 1)
+		return true, { year = ny, month = nm }
+	elseif act == prefix .. "-today" then
+		local today = os.date("%Y-%m-%d") :: string
+		draft.text = today
+		draft.cursor = input.length(today)
+		draft.anchor = nil
+		return true, nil
+	elseif act == prefix .. "-clear" then
+		draft.text = ""
+		draft.cursor = 0
+		draft.anchor = nil
+		return true, nil
+	end
+	local pat_prefix = string.gsub(prefix, "%-", "%%-")
+	local day_str = string.match(act, "^" .. pat_prefix .. "%-day%-(%d%d%d%d%-%d%d%-%d%d)$")
+	if day_str then
+		draft.text = day_str
+		draft.cursor = input.length(day_str)
+		draft.anchor = nil
+		return true, nil
+	end
+	return false, current
+end
+
+local function suggest_key(state: State, form: TaskForm, key: Key): boolean
+	local field_key = form.suggest_field
+	if not field_key or field_key ~= form.focused or not forms.is_suggest_field(field_key) then
+		return false
+	end
+	local field = form.fields[field_key]
+	if not field then
+		return false
+	end
+	local items, _, append_token = forms.build_suggestions(field_key, field, form_suggest_sources(state, form), form.suggest_browse == true)
+	if key.name == "escape" then
+		form.suggest_field = nil
+		form.suggest_index = 1
+		form.suggest_browse = false
+		return true
+	elseif #items == 0 or key.ctrl or key.meta then
+		return false
+	elseif key.name == "down" or key.name == "up" then
+		local offset = if key.name == "down" then 1 else -1
+		form.suggest_index = math.clamp(form.suggest_index + offset, 1, #items)
+		return true
+	elseif key.name == "enter" then
+		local picked = items[math.clamp(form.suggest_index, 1, #items)]
+		if picked then
+			forms.apply_suggestion(field, picked.value, forms.is_multi_suggest(field_key), append_token)
+			form.takeover_revision = nil
+			form.error = nil
+			form.suggest_field = nil
+			form.suggest_index = 1
+			form.suggest_browse = false
+			return true
+		end
+	end
+	return false
+end
+
 local function form_field_id(key: string): string
 	return "main.task-form-fields.field-" .. key .. "." .. key
 end
@@ -1099,6 +1195,10 @@ local function submit_form(state: State, cx: BlockCx)
 		return
 	end
 	commit_pending_list_items(form)
+	form.suggest_field = nil
+	form.suggest_index = 1
+	form.suggest_browse = false
+	form.date_picker = nil
 	local title = data.trim(field_text(form, "title"))
 	local question = data.trim(field_text(form, "question"))
 	if form.question_outcome_uncertain and question ~= "" then
@@ -1492,6 +1592,7 @@ local function submit_milestone_form(state: State, cx: BlockCx)
 	if not form or form.saving or not root or not executable or not can_write(state) then
 		return
 	end
+	form.date_picker = nil
 	local title, description, due_date, clear_due, err, link_projects = milestones.validate_form(form)
 	if err or not title then
 		form.error = err or "Invalid milestone."
@@ -2689,11 +2790,18 @@ local board: BlockDef<State> = {
 		if m_form then
 			if m_form.saving then
 				return false
+			elseif m_form.date_picker then
+				if key.name == "escape" then
+					m_form.date_picker = nil
+				end
+				return true
 			elseif key.name == "escape" then
 				state.milestone_form = nil
 				cx:frame({ { "focus", tern.json.null } })
-			elseif key.name == "enter" and ((key.ctrl or key.meta) or m_form.focused ~= "description") then
+			elseif key.name == "enter" and ((key.ctrl or key.meta) or (m_form.focused ~= "" and m_form.focused ~= "description")) then
 				submit_milestone_form(state, cx)
+			elseif m_form.focused == "" then
+				return false
 			else
 				local draft = if m_form.focused == "title" then m_form.title
 					elseif m_form.focused == "description" then m_form.description
@@ -2710,6 +2818,13 @@ local board: BlockDef<State> = {
 			elseif select_key(form, key) then
 				if key.name == "enter" or key.name == "space" then
 					form.takeover_revision = nil
+				end
+				return true
+			elseif suggest_key(state, form, key) then
+				return true
+			elseif form.date_picker then
+				if key.name == "escape" then
+					form.date_picker = nil
 				end
 				return true
 			elseif key.name == "escape" then
@@ -2738,19 +2853,28 @@ local board: BlockDef<State> = {
 						form.takeover_revision = nil
 					end
 					return input.key(item_draft, key, false)
-				elseif key.name == "enter" and not field_multiline(form, form.focused) then
+				elseif field and key.name == "enter" and not field_multiline(form, form.focused) then
 					if form.takeover_revision then
 						form.error = "Review the assignment change and click Confirm assignment change to save."
 					else
 						submit_form(state, cx)
 					end
 				elseif field then
-					if key.text ~= nil or key.name == "backspace" or key.name == "delete"
+					local changed = key.text ~= nil or key.name == "backspace" or key.name == "delete" or key.name == "paste"
 						or (key.name == "enter" and field_multiline(form, form.focused))
-					then
+					if changed then
 						form.takeover_revision = nil
 					end
-					return input.key(field, key, field_multiline(form, form.focused))
+					local handled = input.key(field, key, field_multiline(form, form.focused))
+					if handled and changed and forms.is_suggest_field(form.focused) then
+						form.suggest_field = form.focused
+						form.suggest_index = 1
+						form.suggest_browse = false
+					elseif handled and forms.is_suggest_field(form.focused) and form.suggest_field == form.focused then
+						form.suggest_index = 1
+						form.suggest_browse = false
+					end
+					return handled
 				else
 					return false
 				end
@@ -3096,10 +3220,12 @@ local board: BlockDef<State> = {
 				else nil
 			if ev.ev == "edit" and draft and not m_form.saving then
 				m_form.focused = field_key :: any
+				m_form.date_picker = nil
 				input.edit(draft, ev, field_key == "description")
 				m_form.error = nil
 			elseif ev.ev == "focus" and draft then
 				m_form.focused = field_key :: any
+				m_form.date_picker = nil
 				cx:frame({ { "focus", ev.id } })
 			elseif ev.ev == "action" then
 				if ev.act == "submit-milestone-form" then
@@ -3109,6 +3235,20 @@ local board: BlockDef<State> = {
 					cx:frame({ { "focus", tern.json.null } })
 				elseif ev.act == "dismiss-milestone-form-error" then
 					m_form.error = nil
+				elseif ev.act == "dismiss-suggest" then
+					m_form.date_picker = nil
+					m_form.focused = ""
+					cx:frame({ { "focus", tern.json.null } })
+				elseif type(ev.act) == "string" and not m_form.saving then
+					local handled, next_dp = handle_dp_action(ev.act, "dp-ms", m_form.date_picker, m_form.due_date)
+					if handled then
+						m_form.date_picker = next_dp
+						m_form.error = nil
+						if next_dp then
+							m_form.focused = ""
+							cx:frame({ { "focus", tern.json.null } })
+						end
+					end
 				end
 			end
 			return
@@ -3122,21 +3262,53 @@ local board: BlockDef<State> = {
 			if ev.ev == "edit" and list_draft and form.phase ~= "writing" then
 				form.takeover_revision = nil
 				form.focused = "item:" .. (list_key :: string)
+				form.date_picker = nil
 				input.edit(list_draft, ev, false)
 				form.error = nil
 			elseif ev.ev == "focus" and list_draft then
 				form.focused = "item:" .. (list_key :: string)
+				form.focused_id = if type(ev.id) == "string" then ev.id else nil
+				form.suggest_field = nil
+				form.suggest_index = 1
+				form.date_picker = nil
 				cx:frame({ { "focus", ev.id } })
 			elseif ev.ev == "edit" and field and form.phase ~= "writing" then
-				form.takeover_revision = nil
+				local text_changed = ev.from ~= ev.to or ev.text ~= ""
+				if text_changed then
+					form.takeover_revision = nil
+				end
 				form.focused = field_key :: string
+				form.date_picker = nil
 				input.edit(field, ev, field_multiline(form, field_key :: string))
+				if forms.is_suggest_field(field_key :: string) then
+					local was_closed = form.suggest_field ~= field_key
+					form.suggest_field = field_key :: string
+					if text_changed then
+						form.suggest_index = 1
+						form.suggest_browse = false
+					elseif was_closed then
+						form.suggest_index = 1
+						form.suggest_browse = true
+					end
+				end
 				form.error = nil
 			elseif ev.ev == "focus" and (field or field_key == "status") then
 				form.focused = field_key :: string
+				form.focused_id = if type(ev.id) == "string" then ev.id else nil
+				form.date_picker = nil
+				if forms.is_suggest_field(field_key :: string) then
+					form.suggest_field = field_key :: string
+					form.suggest_index = 1
+					form.suggest_browse = true
+				else
+					form.suggest_field = nil
+					form.suggest_index = 1
+					form.suggest_browse = false
+				end
 				cx:frame({ { "focus", ev.id } })
 			elseif ev.ev == "change" and field_key and type(ev.value) == "string" and form.phase ~= "writing" then
 				form.takeover_revision = nil
+				form.date_picker = nil
 				local options = select_options_for(form, field_key :: string)
 				if options then
 					if field_key == "status" then
@@ -3154,6 +3326,11 @@ local board: BlockDef<State> = {
 				local options = select_options_for(form, field_key :: string)
 				if options then
 					form.select_open[field_key :: string] = ev.open == true
+					if ev.open == true then
+						form.suggest_field = nil
+						form.suggest_index = 1
+						form.date_picker = nil
+					end
 					local current = if field_key == "status" then (form.status or "") else if field then field.text else ""
 					form.select_active[field_key :: string] = initial_choice(options, current)
 				end
@@ -3183,10 +3360,22 @@ local board: BlockDef<State> = {
 					cancel_form(state, cx)
 				elseif ev.act == "dismiss-form-error" then
 					form.error = nil
+				elseif ev.act == "dismiss-suggest" then
+					form.suggest_field = nil
+					form.suggest_index = 1
+					form.suggest_browse = false
+					form.date_picker = nil
+					form.focused = ""
+					form.focused_id = nil
+					cx:frame({ { "focus", tern.json.null } })
 				elseif ev.act == "toggle-more" and form.phase ~= "writing" then
 					local focused_key = string.match(form.focused, "^item:(.+)$") or form.focused
+					form.date_picker = nil
 					if form.more and field_advanced(form, focused_key) then
 						form.focused = "title"
+						form.focused_id = form_field_id("title")
+						form.suggest_field = nil
+						form.suggest_index = 1
 						cx:frame({ { "focus", form_field_id("title") } })
 					end
 					form.more = not form.more
@@ -3205,6 +3394,45 @@ local board: BlockDef<State> = {
 					local conflict = mine or saved
 					local add_key = string.match(ev.act, "^add%-item%-(%w+)$")
 					local remove_key, remove_index = string.match(ev.act, "^remove%-item%-(%w+)%-(%d+)$")
+					local pick_key, pick_idx = string.match(ev.act, "^pick%-suggest%-([%a]+)%-(%d+)$")
+					if pick_key and pick_idx and forms.is_suggest_field(pick_key) then
+						local target = form.fields[pick_key]
+						local index = tonumber(pick_idx)
+						if target and index then
+							local items, _, append_token = forms.build_suggestions(pick_key, target, form_suggest_sources(state, form), form.suggest_browse == true)
+							local picked = items[index]
+							if picked then
+								forms.apply_suggestion(target, picked.value, forms.is_multi_suggest(pick_key), append_token)
+								form.takeover_revision = nil
+								form.error = nil
+							end
+						end
+						form.suggest_field = nil
+						form.suggest_index = 1
+						form.suggest_browse = false
+						if form.focused == pick_key and form.focused_id then
+							cx:frame({ { "focus", form.focused_id } })
+						end
+					elseif form.fields.dueDate then
+						local before_date = form.fields.dueDate.text
+						local dp_handled, next_dp = handle_dp_action(ev.act, "dp-task", form.date_picker, form.fields.dueDate)
+						if dp_handled then
+							form.date_picker = next_dp
+							form.suggest_field = nil
+							form.suggest_index = 1
+							form.suggest_browse = false
+							form.error = nil
+							if form.fields.dueDate.text ~= before_date then
+								form.takeover_revision = nil
+							end
+							if next_dp then
+								form.focused = ""
+								form.focused_id = nil
+								cx:frame({ { "focus", tern.json.null } })
+							end
+							return
+						end
+					end
 					if conflict and form.conflicts[conflict] then
 						local original = form.original
 						if saved and original then

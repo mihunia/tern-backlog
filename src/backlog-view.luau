@@ -1860,7 +1860,7 @@ local function filter_controls(state: ViewState): { Node }
 	return nodes
 end
 
-local function list_task_row(state: ViewState, task: Task, sub_stats: { [string]: { total: number, done: number } }, depth: number): Node
+local function list_task_row(state: ViewState, task: Task, sub_stats: { [string]: { total: number, done: number } }, depth: number, avail_cols: number): Node
 	local indented = depth > 0
 	local glyph = status_glyph(task.status, false)
 	local glyph_role = "backlog-column-glyph-" .. status_tone(task.status)
@@ -1882,31 +1882,61 @@ local function list_task_row(state: ViewState, task: Task, sub_stats: { [string]
 	}))
 	table.insert(children, ui.node("text", {
 		key = "title", role = "backlog-list-title",
-		spans = { task.title }, grow = 1, truncate = "end",
+		spans = { task.title }, grow = 1, basis = 0, truncate = "end",
 	}))
+	local tags: { Node } = {}
 	local parent_id = data.trim(task.parentTaskId or "")
 	if not indented and parent_id ~= "" then
-		table.insert(children, ui.node("badge", {
+		table.insert(tags, ui.node("badge", {
 			key = "parent", text = "↳ " .. parent_id, tone = "neutral", role = "backlog-parent-badge",
 		}))
 	end
 	local sub = sub_stats[string.lower(task.id)]
 	if sub and sub.total > 0 then
 		local all_sub = sub.done >= sub.total
-		table.insert(children, ui.node("badge", {
+		table.insert(tags, ui.node("badge", {
 			key = "subtasks",
 			text = "↳ " .. tostring(sub.done) .. "/" .. tostring(sub.total),
 			tone = if all_sub then "success" else "neutral",
 		}))
 	end
-	if task.type and data.trim(task.type) ~= "" then
-		table.insert(children, type_badge(task.type))
+	local show_type = avail_cols >= 72
+	local max_labels = if avail_cols >= 105 then 2
+		elseif avail_cols >= 88 then 1
+		else 0
+	if show_type and task.type and data.trim(task.type) ~= "" then
+		table.insert(tags, type_badge(task.type))
 	end
-	for _, label in task.labels or {} do
-		table.insert(children, label_badge(label))
+	local all_labels = task.labels or {}
+	if show_type then
+		for i, label in all_labels do
+			if i > max_labels then
+				break
+			end
+			table.insert(tags, label_badge(label))
+		end
+		if #all_labels > max_labels then
+			local extra_labels = {}
+			for i = max_labels + 1, #all_labels do
+				table.insert(extra_labels, "#" .. all_labels[i])
+			end
+			table.insert(tags, ui.node("badge", {
+				key = "labels-more",
+				text = "+" .. tostring(#extra_labels),
+				tone = "neutral",
+				role = "backlog-list-labels-more",
+				title = table.concat(extra_labels, ", "),
+			}))
+		end
+	end
+	if #tags > 0 then
+		table.insert(children, ui.node("row", {
+			key = "tags", role = "backlog-list-tags",
+			gap = "xs", align = "center",
+		}, tags))
 	end
 	local date_text = display_task_date(task.updatedAt, true) or display_task_date(task.createdAt, false)
-	if date_text then
+	if date_text and avail_cols >= 52 then
 		table.insert(children, ui.node("text", {
 			key = "date", role = "backlog-list-date",
 			spans = { ui.span(date_text, "muted") },
@@ -1929,7 +1959,7 @@ local function list_task_row(state: ViewState, task: Task, sub_stats: { [string]
 	})
 end
 
-local function ordered_list_items(state: ViewState, tasks: { Task }, sub_stats: { [string]: { total: number, done: number } }): { Node }
+local function ordered_list_items(state: ViewState, tasks: { Task }, sub_stats: { [string]: { total: number, done: number } }, avail_cols: number): { Node }
 	local present: { [string]: boolean } = {}
 	local children_by_parent: { [string]: { Task } } = {}
 	for _, t in tasks do
@@ -1949,7 +1979,7 @@ local function ordered_list_items(state: ViewState, tasks: { Task }, sub_stats: 
 		local lk = string.lower(t.id)
 		if emitted[lk] then return end
 		emitted[lk] = true
-		table.insert(items, list_task_row(state, t, sub_stats, depth))
+		table.insert(items, list_task_row(state, t, sub_stats, depth, avail_cols))
 		for _, child in children_by_parent[lk] or {} do
 			emit_tree(child, depth + 1)
 		end
@@ -1967,7 +1997,7 @@ local function ordered_list_items(state: ViewState, tasks: { Task }, sub_stats: 
 	return items
 end
 
-local function list_content(state: ViewState): { Node }
+local function list_content(state: ViewState, avail_cols: number): { Node }
 	local sub_stats = build_subtask_stats(state)
 	local out: { Node } = {
 		ui.node("row", { key = "list-scope", role = "backlog-list-scope", gap = "xs", align = "center" }, {
@@ -2005,7 +2035,7 @@ local function list_content(state: ViewState): { Node }
 				}))
 			else
 				table.insert(body, ui.node("col", { key = "scope-group", role = "backlog-list-group", gap = "xs" }, {
-					ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, visible, sub_stats)),
+					ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, visible, sub_stats, avail_cols)),
 				}))
 			end
 		end
@@ -2019,7 +2049,7 @@ local function list_content(state: ViewState): { Node }
 				local glyph_role = "backlog-column-glyph-" .. (if column.unknown then "warning" else status_tone(column.label))
 				local group_children: { Node } = {
 					ui.node("row", { key = "header", role = "backlog-list-group-header", gap = "sm", align = "center" }, {
-						ui.button(if collapsed then "▸" else "▾", {
+						ui.button(if collapsed then "▶" else "▼", {
 							key = "toggle", size = "sm", variant = "quiet",
 							role = "backlog-milestone-chevron",
 							actions = { click = "toggle-list-group=" .. column.key },
@@ -2030,7 +2060,7 @@ local function list_content(state: ViewState): { Node }
 					}),
 				}
 				if not collapsed then
-					table.insert(group_children, ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, column.tasks, sub_stats)))
+					table.insert(group_children, ui.node("list", { key = "tasks", role = "backlog-list-items", selected = nil }, ordered_list_items(state, column.tasks, sub_stats, avail_cols)))
 				end
 				table.insert(body, ui.node("col", { key = column.key, role = "backlog-list-group", gap = "xs" }, group_children))
 			end
@@ -2520,7 +2550,7 @@ local function calendar_content(state: ViewState, deps: Deps): { Node }
 		local undated_label = if state.calendar_field == "due" then "No due date" else "No date"
 		local undated_children: { Node } = {
 			ui.node("row", { key = "uh", gap = "sm", align = "center" }, {
-				ui.button(if state.calendar_undated_open then "▾" else "▸", {
+				ui.button(if state.calendar_undated_open then "▼" else "▶", {
 					key = "toggle-undated", size = "sm", variant = "quiet",
 					role = "backlog-milestone-chevron",
 					actions = { click = "cal-toggle-undated" },
@@ -2591,7 +2621,8 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 	end
 
 	if state.tasks_view == "list" then
-		for _, node in list_content(state) do
+		local avail_cols = if detail then math.max(0, cx.cols - 36) else cx.cols
+		for _, node in list_content(state, avail_cols) do
 			table.insert(rows, node)
 		end
 		return ui.node("col", { role = if detail then "backlog-main-with-drawer" else "backlog-board", grow = 1, min = { h = 0 } }, rows)
@@ -2645,9 +2676,27 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 		for _, g in archived_groups do
 			if #g.tasks > 0 then table.insert(groups, g) end
 		end
+		local compact_lanes = not detail and cx.cols < #lane_cols * 33
+		local active_col_idx = math.clamp(state.column, 1, math.max(1, #state.columns))
+		if compact_lanes then
+			local tabs = {}
+			for index, column in state.columns do
+				table.insert(tabs, { id = tostring(index), label = column.label, badge = tostring(#column.tasks) })
+			end
+			table.insert(rows, ui.node("tabs", {
+				key = "status-tabs",
+				role = "backlog-status-tabs",
+				items = tabs,
+				active = tostring(active_col_idx),
+			}))
+		end
+		local active_col = state.columns[active_col_idx]
+		local active_key = if not active_col then "" elseif active_col.unknown then "__unknown__" else string.lower(active_col.label)
 		local lane_nodes: { Node } = {}
 		local sub_stats = build_subtask_stats(state)
 		for _, group in groups do
+			local lane_key = "lane:" .. group.key
+			local collapsed = state.milestone_collapsed[lane_key] == true
 			local by_status: { [string]: { Task } } = {}
 			for _, task in group.tasks do
 				local sk = string.lower(task.status)
@@ -2656,38 +2705,71 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 				table.insert(by_status[bucket_key], task)
 			end
 			local cells: { Node } = {}
-			for ci, col in lane_cols do
-				local bucket_key = if col.unknown then "__unknown__" else string.lower(col.label)
-				local ctasks = by_status[bucket_key] or {}
-				local cards: { Node } = {}
-				for _, task in ctasks do
-					local card_body, summary = build_card_body(state, task, col.unknown == true, false, sub_stats)
-					table.insert(cards, ui.node("col", {
-						key = "lane-t-" .. task_key(task.id), role = "backlog-lane-card",
-						title = task.title .. "\n" .. summary,
-						align = "stretch", min = { w = 0 },
-						actions = { click = "open-task=" .. task.id },
-					}, { card_body }))
+			if not collapsed then
+				for ci, col in lane_cols do
+					local bucket_key = if col.unknown then "__unknown__" else string.lower(col.label)
+					if not compact_lanes or bucket_key == active_key then
+						local ctasks = by_status[bucket_key] or {}
+						local cards: { Node } = {}
+						for _, task in ctasks do
+							local card_body, summary = build_card_body(state, task, col.unknown == true, false, sub_stats)
+							table.insert(cards, ui.node("col", {
+								key = "lane-t-" .. task_key(task.id), role = "backlog-lane-card",
+								title = task.title .. "\n" .. summary,
+								align = "stretch", min = { w = 0 },
+								actions = { click = "open-task=" .. task.id },
+							}, { card_body }))
+						end
+						if #cards == 0 then
+							table.insert(cards, ui.node("text", { key = "empty", spans = { ui.span("—", "muted") } }))
+						end
+						local cell_children: { Node } = {}
+						if not compact_lanes then
+							table.insert(cell_children, ui.node("row", { key = "ch", gap = "xs", align = "center" }, {
+								ui.node("text", { key = "g", role = "backlog-column-glyph-" .. (if col.unknown then "warning" else status_tone(col.label)), spans = { status_glyph(col.label, col.unknown) } }),
+								ui.node("text", { key = "l", role = "backlog-form-meta", spans = { ui.span(col.label .. " " .. tostring(#ctasks), "muted") } }),
+							}))
+						end
+						table.insert(cell_children, ui.node("col", { key = "cards", gap = "xs", align = "stretch", min = { w = 0 } }, cards))
+						table.insert(cells, ui.node("col", { key = "cell-" .. tostring(ci), role = "backlog-lane-cell", gap = "xs", grow = 1, basis = 0, align = "stretch", min = { w = 0 } }, cell_children))
+					end
 				end
-				if #cards == 0 then
-					table.insert(cards, ui.node("text", { key = "empty", spans = { ui.span("—", "muted") } }))
+				if #cells == 0 and compact_lanes then
+					table.insert(cells, ui.node("col", { key = "cell-empty", role = "backlog-lane-cell", gap = "xs", grow = 1, basis = 0, align = "stretch", min = { w = 0 } }, {
+						ui.node("text", { key = "empty", spans = { ui.span("—", "muted") } }),
+					}))
 				end
-				table.insert(cells, ui.node("col", { key = "cell-" .. tostring(ci), role = "backlog-lane-cell", gap = "xs", grow = 1, basis = 0, align = "stretch", min = { w = 0 } }, {
-					ui.node("row", { key = "ch", gap = "xs", align = "center" }, {
-						ui.node("text", { key = "g", role = "backlog-column-glyph-" .. (if col.unknown then "warning" else status_tone(col.label)), spans = { status_glyph(col.label, col.unknown) } }),
-						ui.node("text", { key = "l", role = "backlog-form-meta", spans = { ui.span(col.label .. " " .. tostring(#ctasks), "muted") } }),
-					}),
-					ui.node("col", { key = "cards", gap = "xs", align = "stretch", min = { w = 0 } }, cards),
-				}))
 			end
 			local pct = math.floor(group.progress + 0.5)
-			table.insert(lane_nodes, ui.node("col", { key = "lane-" .. group.key, role = "backlog-milestone-group", gap = "sm", align = "stretch", min = { w = 0 } }, {
-				ui.node("row", { key = "lh", gap = "sm", align = "center" }, {
-					ui.node("text", { key = "lt", role = "backlog-milestone-title", spans = { ui.span(group.title, "strong") } }),
-					ui.badge(tostring(group.done_count) .. "/" .. tostring(group.total) .. " · " .. tostring(pct) .. "%", if pct == 100 then "success" else "neutral"),
+			local header_children: { Node } = {
+				ui.button(if collapsed then "▶" else "▼", {
+					key = "toggle", size = "sm", variant = "quiet",
+					role = "backlog-milestone-chevron",
+					title = if collapsed then "Expand lane" else "Collapse lane",
+					aria = if collapsed then "Expand " .. group.title else "Collapse " .. group.title,
+					actions = { click = "toggle-milestone-group=" .. lane_key },
 				}),
-				ui.node("row", { key = "cells", gap = "sm", align = "stretch", min = { w = 0 } }, cells),
-			}))
+				ui.node("text", {
+					key = "lt", role = "backlog-lane-title",
+					title = if collapsed then "Expand lane" else "Collapse lane",
+					spans = { ui.span(group.title, "strong") },
+					actions = { click = "toggle-milestone-group=" .. lane_key },
+				}),
+				ui.badge(tostring(group.done_count) .. "/" .. tostring(group.total) .. " · " .. tostring(pct) .. "%", if pct == 100 then "success" else "neutral"),
+			}
+			if compact_lanes and active_key ~= "" then
+				local active_n = #(by_status[active_key] or {})
+				if active_n > 0 then
+					table.insert(header_children, ui.badge(tostring(active_n) .. " shown", "neutral"))
+				end
+			end
+			local lane_children: { Node } = {
+				ui.node("row", { key = "lh", gap = "sm", align = "center", wrap = true }, header_children),
+			}
+			if not collapsed then
+				table.insert(lane_children, ui.node("row", { key = "cells", gap = "sm", align = "stretch", min = { w = 0 } }, cells))
+			end
+			table.insert(lane_nodes, ui.node("col", { key = "lane-" .. group.key, role = "backlog-milestone-group", gap = "sm", align = "stretch", min = { w = 0 } }, lane_children))
 		end
 		table.insert(rows, ui.node("scroll", { key = "lanes-scroll", role = "backlog-milestones", grow = 1, basis = 0, min = { h = 0 }, gap = "sm" }, lane_nodes))
 		return ui.node("col", { role = if detail then "backlog-main-with-drawer" else "backlog-board", grow = 1, min = { h = 0 } }, rows)
@@ -2718,9 +2800,142 @@ local function board_view(state: ViewState, deps: Deps, cx: BlockCx, detail: Det
 	return ui.node("col", { role = if detail then "backlog-main-with-drawer" else "backlog-board", grow = 1, min = { h = 0 } }, rows)
 end
 
-local function form_field_view(form: TaskForm, spec: any, layout: string): Node
+local function suggest_dropdown(form: TaskForm, spec: any, draft: input.Draft, suggest_sources: forms.SuggestSources?): Node?
+	if not suggest_sources or not forms.is_suggest_field(spec.key) or form.suggest_field ~= spec.key or form.phase == "writing" then
+		return nil
+	end
+	local items, query = forms.build_suggestions(spec.key, draft, suggest_sources, form.suggest_browse == true)
+	if #items == 0 then
+		if query == "" then
+			return nil
+		end
+		return ui.node("col", { key = "suggest-list", role = "backlog-suggest-list" }, {
+			ui.node("text", {
+				key = "empty", role = "backlog-suggest-empty",
+				spans = { ui.span("No matching " .. string.lower(spec.label), "muted") },
+			}),
+		})
+	end
+	local active_idx = math.clamp(form.suggest_index, 1, #items)
+	local rows: { Node } = {}
+	for i, item in items do
+		local item_role = if i == active_idx then "backlog-suggest-item-active" else "backlog-suggest-item"
+		local tip = if item.meta then (item.label .. " (" .. item.meta .. ")") else item.label
+		if item.meta then
+			table.insert(rows, ui.node("col", {
+				key = "s-" .. tostring(i),
+				role = item_role,
+				align = "stretch",
+				min = { w = 0 },
+				title = tip,
+				actions = { click = "pick-suggest-" .. spec.key .. "-" .. tostring(i) },
+			}, {
+				ui.node("text", {
+					key = "l", role = "backlog-suggest-label",
+					spans = { ui.span(item.label, if i == active_idx then "strong" else nil) },
+				}),
+				ui.node("text", {
+					key = "m", role = "backlog-suggest-meta",
+					spans = { ui.span(item.meta, "mono muted") },
+				}),
+			}))
+		else
+			table.insert(rows, ui.node("row", {
+				key = "s-" .. tostring(i),
+				role = item_role,
+				align = "center",
+				min = { w = 0 },
+				title = tip,
+				actions = { click = "pick-suggest-" .. spec.key .. "-" .. tostring(i) },
+			}, {
+				ui.node("text", {
+					key = "l", role = "backlog-suggest-label",
+					spans = { ui.span(item.label, if i == active_idx then "strong" else nil) },
+					grow = 1, basis = 0,
+				}),
+			}))
+		end
+	end
+	return ui.node("col", { key = "suggest-list", role = "backlog-suggest-list", gap = "xs" }, rows)
+end
+
+local function date_picker_popover(picker: { year: number, month: number }, current_value: string, prefix: string): Node
+	local today = os.date("%Y-%m-%d") :: string
+	local selected = calendar.extract_date(current_value)
+	local grid = calendar.build_month(picker.year, picker.month, today, {}, {}, "due")
+	local header = ui.node("row", { key = "dp-head", role = "backlog-dp-header", gap = "xs", align = "center", justify = "between" }, {
+		ui.button("‹", {
+			key = "prev", size = "sm", variant = "quiet",
+			title = "Previous month", aria = "Previous month",
+			actions = { click = prefix .. "-prev" },
+		}),
+		ui.node("text", {
+			key = "label", role = "backlog-dp-month",
+			spans = { ui.span(grid.label, "strong") }, grow = 1,
+		}),
+		ui.button("›", {
+			key = "next", size = "sm", variant = "quiet",
+			title = "Next month", aria = "Next month",
+			actions = { click = prefix .. "-next" },
+		}),
+	})
+	local weekday_nodes: { Node } = {}
+	for i, wlabel in calendar.WEEKDAY_LABELS do
+		table.insert(weekday_nodes, ui.node("text", {
+			key = "wd-" .. tostring(i), role = "backlog-dp-weekday",
+			spans = { string.sub(wlabel, 1, 2) },
+		}))
+	end
+	local week_rows: { Node } = {
+		ui.node("row", { key = "dp-weekdays", role = "backlog-dp-weekdays" }, weekday_nodes),
+	}
+	for wi, week in grid.weeks do
+		local day_nodes: { Node } = {}
+		for di, day in week do
+			local role = if selected and day.date == selected then "backlog-dp-day-selected"
+				elseif day.is_today then "backlog-dp-day-today"
+				elseif not day.in_month then "backlog-dp-day-out"
+				else "backlog-dp-day"
+			table.insert(day_nodes, ui.button(tostring(day.day), {
+				key = "d-" .. tostring(di),
+				size = "sm",
+				variant = if selected and day.date == selected then "primary" else "quiet",
+				role = role,
+				title = day.date,
+				aria = day.date,
+				actions = { click = prefix .. "-day-" .. day.date },
+			}))
+		end
+		table.insert(week_rows, ui.node("row", { key = "w-" .. tostring(wi), role = "backlog-dp-week" }, day_nodes))
+	end
+	local footer = ui.node("row", { key = "dp-foot", role = "backlog-dp-footer", gap = "xs", align = "center", justify = "between" }, {
+		ui.button("Today", {
+			key = "today", size = "sm", variant = "quiet",
+			actions = { click = prefix .. "-today" },
+		}),
+		ui.button("Clear", {
+			key = "clear", size = "sm", variant = "quiet",
+			disabled = data.trim(current_value) == "",
+			actions = { click = prefix .. "-clear" },
+		}),
+	})
+	return ui.node("col", { key = "dp-popover", role = "backlog-dp-popover", gap = "xs", aria = "Date picker" }, {
+		header,
+		ui.node("col", { key = "dp-grid", role = "backlog-dp-grid", gap = "xs" }, week_rows),
+		footer,
+	})
+end
+
+local function form_field_view(form: TaskForm, spec: any, layout: string, suggest_sources: forms.SuggestSources?): Node
 	local draft = form.fields[spec.key] :: input.Draft
 	local horizontal = layout == "property"
+	local is_suggest = forms.is_suggest_field(spec.key)
+	local is_date = spec.key == "dueDate"
+	local dropdown = suggest_dropdown(form, spec, draft, suggest_sources)
+	local date_popover = if is_date and form.date_picker and form.phase ~= "writing"
+		then date_picker_popover(form.date_picker, draft.text, "dp-task")
+		else nil
+	local wrap_in_col = is_suggest or is_date or (spec.key == "assignees" and form.mode == "create")
 	local common = {
 		key = spec.key,
 		text = draft.text,
@@ -2729,8 +2944,8 @@ local function form_field_view(form: TaskForm, spec: any, layout: string): Node
 		placeholder = spec.placeholder,
 		aria = spec.label,
 		readonly = form.phase == "writing",
-		grow = if (horizontal and spec.key ~= "assignees") or spec.key == "question" then 1 else nil,
-		basis = if (horizontal and spec.key ~= "assignees") or spec.key == "question" then 0 else nil,
+		grow = if (horizontal and not wrap_in_col) or spec.key == "question" then 1 else nil,
+		basis = if (horizontal and not wrap_in_col) or spec.key == "question" then 0 else nil,
 	}
 	local control: Node
 	if spec.options then
@@ -2760,14 +2975,48 @@ local function form_field_view(form: TaskForm, spec: any, layout: string): Node
 	end
 
 	local value: Node = control
+	local wrap_role = if dropdown then "backlog-suggest-wrap-open" else "backlog-suggest-wrap"
 	if spec.key == "assignees" and form.mode == "create" then
-		value = ui.node("col", { key = "assignee-value", grow = if horizontal then 1 else nil, basis = if horizontal then 0 else nil, gap = "xs" }, {
-			control,
+		local anchor_children: { Node } = { control }
+		if dropdown then
+			table.insert(anchor_children, dropdown)
+		end
+		value = ui.node("col", { key = "assignee-value", grow = if horizontal then 1 else nil, basis = if horizontal then 0 else nil, gap = "xs", min = { w = 0 } }, {
+			ui.node("col", { key = "anchor", role = wrap_role, min = { w = 0 } }, anchor_children),
 			ui.button(if form.leave_unassigned then "Leave blank unassigned" else "Use project default when blank", {
 				key = "assignee-default", size = "sm", variant = "quiet",
 				actions = { click = "toggle-assignee-default" }, disabled = form.phase == "writing",
 			}),
 		})
+	elseif is_date then
+		local dp_row = ui.node("row", { key = "dp-row", role = "backlog-dp-row", gap = "xs", align = "center" }, {
+			control,
+			ui.button("", {
+				key = "dp-trigger", icon = "calendar", size = "sm",
+				variant = if date_popover then "primary" else "default",
+				role = "backlog-dp-trigger",
+				title = "Pick due date", aria = "Pick due date",
+				disabled = form.phase == "writing",
+				actions = { click = "dp-task-toggle" },
+			}),
+		})
+		local wrap_children: { Node } = { dp_row }
+		if date_popover then
+			table.insert(wrap_children, date_popover)
+		end
+		value = ui.node("col", {
+			key = "dp-wrap",
+			role = if date_popover then "backlog-suggest-wrap-open" else "backlog-suggest-wrap",
+			grow = if horizontal then 1 else nil,
+			basis = if horizontal then 0 else nil,
+			min = { w = 0 },
+		}, wrap_children)
+	elseif is_suggest then
+		local wrap_children: { Node } = { control }
+		if dropdown then
+			table.insert(wrap_children, dropdown)
+		end
+		value = ui.node("col", { key = "suggest-wrap", role = wrap_role, grow = if horizontal then 1 else nil, basis = if horizontal then 0 else nil, min = { w = 0 } }, wrap_children)
 	end
 
 	local label = ui.node("text", {
@@ -2803,8 +3052,9 @@ local function form_field_view(form: TaskForm, spec: any, layout: string): Node
 		return ui.node("col", { key = "field-question", role = "backlog-form-extra-field", gap = "xs" }, children)
 	end
 	if layout == "property" then
-		return ui.node("row", { key = "field-" .. spec.key, role = "backlog-form-property", grow = 1, basis = 0, min = { w = "24ch" }, gap = "sm", align = if spec.multiline then "start" else "center" }, {
-		ui.node("text", { key = "label", role = "backlog-form-property-label", spans = { ui.span(spec.label, "muted") }, min = { w = "14ch" } }),
+		local align_top = spec.multiline or (spec.key == "assignees" and form.mode == "create")
+		return ui.node("row", { key = "field-" .. spec.key, role = "backlog-form-property", grow = 1, basis = 0, min = { w = "24ch" }, gap = "sm", align = if align_top then "start" else "center" }, {
+			ui.node("text", { key = "label", role = "backlog-form-property-label", spans = { ui.span(spec.label, "muted") }, min = { w = "14ch" } }),
 			value,
 		})
 	elseif layout == "body" then
@@ -2849,16 +3099,20 @@ local function list_field_view(form: TaskForm, spec: any): Node
 	})
 end
 
-local function append_property_row(children: { Node }, form: TaskForm, specs: { [string]: any }, keys: { string }, row_key: string)
+local function append_property_row(children: { Node }, form: TaskForm, specs: { [string]: any }, keys: { string }, row_key: string, suggest_sources: forms.SuggestSources?)
 	local fields = {}
 	for _, key in keys do
 		local spec = specs[key]
 		if spec then
-			table.insert(fields, form_field_view(form, spec, "property"))
+			table.insert(fields, form_field_view(form, spec, "property", suggest_sources))
 		end
 	end
 	if #fields > 0 then
-		table.insert(children, ui.node("row", { key = row_key, role = "backlog-form-property-row", gap = "md", wrap = true, align = "start" }, fields))
+		table.insert(children, ui.node("row", {
+			key = row_key,
+			role = "backlog-form-property-row",
+			gap = "md", wrap = true, align = "start",
+		}, fields))
 	end
 end
 
@@ -2921,8 +3175,16 @@ local function form_view(state: ViewState, deps: Deps, form: TaskForm): Node
 		by_key[spec.key] = spec
 	end
 
+	local suggest_sources = forms.make_suggest_sources(
+		state.filter_options.labels,
+		state.filter_options.assignees,
+		state.milestones,
+		state.all_tasks,
+		state.completed_tasks,
+		form.id
+	)
 	local fields = {
-		form_field_view(form, by_key.title, "title"),
+		form_field_view(form, by_key.title, "title", suggest_sources),
 	}
 	local properties: { Node } = {
 		ui.node("text", {
@@ -2953,12 +3215,14 @@ local function form_view(state: ViewState, deps: Deps, form: TaskForm): Node
 	table.insert(properties, ui.node("row", {
 		key = "property-status-priority", role = "backlog-form-property-row",
 		gap = "md", wrap = true, align = "start",
-	}, { status, form_field_view(form, by_key.priority, "property") }))
-	append_property_row(properties, form, by_key, { "labels", "milestone" }, "property-labels-milestone")
-	append_property_row(properties, form, by_key, { "assignees", "type" }, "property-assignee-type")
-	append_property_row(properties, form, by_key, { "dueDate", "dependencies" }, "property-date-dependencies")
+	}, { status, form_field_view(form, by_key.priority, "property", suggest_sources) }))
+	append_property_row(properties, form, by_key, { "labels", "milestone" }, "property-labels-milestone", suggest_sources)
+	append_property_row(properties, form, by_key, { "assignees", "type" }, "property-assignee-type", suggest_sources)
+	append_property_row(properties, form, by_key, { "dueDate", "dependencies" }, "property-date-dependencies", suggest_sources)
 	table.insert(fields, ui.node("col", {
-		key = "properties", role = "backlog-form-properties", gap = "md",
+		key = "properties",
+		role = "backlog-form-properties",
+		gap = "md",
 	}, properties))
 	if form.mode == "edit" and form.original then
 		append_section(fields, task_dates_line(form.original))
@@ -2986,7 +3250,7 @@ local function form_view(state: ViewState, deps: Deps, form: TaskForm): Node
 			for _, key in group.keys do
 				local spec = by_key[key]
 				if spec and spec.advanced then
-					table.insert(group_children, if table.find(LIST_FIELD_KEYS, key) then list_field_view(form, spec) else form_field_view(form, spec, "extra"))
+					table.insert(group_children, if table.find(LIST_FIELD_KEYS, key) then list_field_view(form, spec) else form_field_view(form, spec, "extra", suggest_sources))
 				end
 			end
 			if #group_children > 0 then
@@ -2999,7 +3263,11 @@ local function form_view(state: ViewState, deps: Deps, form: TaskForm): Node
 				for _, child in group_children do
 					table.insert(section, child)
 				end
-				table.insert(extra, ui.node("col", { key = group.key, role = "backlog-form-subsection", gap = "md" }, section))
+				table.insert(extra, ui.node("col", {
+					key = group.key,
+					role = "backlog-form-subsection",
+					gap = "md",
+				}, section))
 			end
 		end
 		table.insert(fields, ui.node("col", {
@@ -3091,7 +3359,17 @@ local function form_view(state: ViewState, deps: Deps, form: TaskForm): Node
 		table.insert(rows, ui.text(ui.span(state.error, "warning")))
 		table.insert(rows, ui.row({ action_button("Refresh", "refresh", "r", state.loading or state.refreshing) }))
 	end
-	return ui.node("col", { role = "backlog-task-form", gap = "md" }, rows)
+	if (form.suggest_field or form.date_picker) and form.phase ~= "writing" then
+		table.insert(rows, ui.node("col", {
+			key = "suggest-backdrop",
+			role = "backlog-suggest-backdrop",
+			actions = { click = "dismiss-suggest" },
+		}, { ui.text(" ") }))
+	end
+	return ui.node("col", {
+		role = "backlog-task-form",
+		gap = "md",
+	}, rows)
 end
 
 local function milestone_task_row(task: Task): Node
@@ -3128,7 +3406,7 @@ local function milestone_group_view(state: ViewState, deps: Deps, group: Milesto
 	local pending = group.id ~= nil and writes.pending(state.root, "milestone:" .. (group.id :: string))
 
 	local left: { Node } = {
-		ui.button(if collapsed then "▸" else "▾", {
+		ui.button(if collapsed then "▶" else "▼", {
 			key = "toggle", size = "sm", variant = "quiet",
 			role = "backlog-milestone-chevron",
 			title = if collapsed then "Expand milestone" else "Collapse milestone",
@@ -3474,13 +3752,36 @@ local function milestone_form_view(state: ViewState, deps: Deps, form: Milestone
 			}),
 		}))
 	end
+	local ms_dp = if form.date_picker and not form.saving
+		then date_picker_popover(form.date_picker, form.due_date.text, "dp-ms")
+		else nil
+	local ms_due_children: { Node } = {
+		ui.node("row", { key = "dp-row", role = "backlog-dp-row", gap = "xs", align = "center" }, {
+			ui.node("input", {
+				key = "due_date", text = form.due_date.text, cursor = form.due_date.cursor, anchor = form.due_date.anchor,
+				placeholder = if form.mode == "rename" then "Leave blank to clear due date" else "Optional YYYY-MM-DD",
+				aria = "Milestone due date", disabled = form.saving,
+			}),
+			ui.button("", {
+				key = "dp-trigger", icon = "calendar", size = "sm",
+				variant = if ms_dp then "primary" else "default",
+				role = "backlog-dp-trigger",
+				title = "Pick due date", aria = "Pick due date",
+				disabled = form.saving,
+				actions = { click = "dp-ms-toggle" },
+			}),
+		}),
+	}
+	if ms_dp then
+		table.insert(ms_due_children, ms_dp)
+	end
 	table.insert(fields, ui.node("col", { key = "field-due_date", role = "backlog-form-section", gap = "xs" }, {
 		ui.node("text", { key = "label", role = "backlog-form-section-title", spans = { ui.span("Due date (YYYY-MM-DD)", "muted") } }),
-		ui.node("input", {
-			key = "due_date", text = form.due_date.text, cursor = form.due_date.cursor, anchor = form.due_date.anchor,
-			placeholder = if form.mode == "rename" then "Leave blank to clear due date" else "Optional YYYY-MM-DD",
-			aria = "Milestone due date", disabled = form.saving,
-		}),
+		ui.node("col", {
+			key = "dp-wrap",
+			role = if ms_dp then "backlog-suggest-wrap-open" else "backlog-suggest-wrap",
+			min = { w = 0 },
+		}, ms_due_children),
 	}))
 	if form.mode == "add" and #(state.workspace_projects or {}) >= 2 and data.supports_multi_answer(state.cli_version) then
 		table.insert(fields, ui.node("col", { key = "field-link_projects", role = "backlog-form-section", gap = "xs" }, {
@@ -3494,6 +3795,13 @@ local function milestone_form_view(state: ViewState, deps: Deps, form: Milestone
 	table.insert(rows, ui.node("scroll", {
 		key = "milestone-form-fields", role = "backlog-form-fields", grow = 1, basis = 0, min = { h = 0 }, gap = "md",
 	}, fields))
+	if ms_dp then
+		table.insert(rows, ui.node("col", {
+			key = "suggest-backdrop",
+			role = "backlog-suggest-backdrop",
+			actions = { click = "dismiss-suggest" },
+		}, { ui.text(" ") }))
+	end
 	return ui.node("col", { role = "backlog-task-form", gap = "md" }, rows)
 end
 

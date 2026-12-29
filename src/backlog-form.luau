@@ -7,6 +7,15 @@ local session = require("./backlog-session")
 
 type Details = data.Details
 
+export type Suggestion = { value: string, label: string, meta: string? }
+export type SuggestSources = {
+	labels: { string },
+	assignees: { string },
+	milestones: { data.Milestone },
+	tasks: { data.Task },
+	exclude_task_id: string?,
+}
+
 export type TaskForm = {
 	mode: "create" | "edit",
 	id: string?,
@@ -18,9 +27,14 @@ export type TaskForm = {
 	fields: { [string]: input.Draft },
 	item_inputs: { [string]: input.Draft },
 	focused: string,
+	focused_id: string?,
 	more: boolean,
 	select_open: { [string]: boolean },
 	select_active: { [string]: string },
+	suggest_field: string?,
+	suggest_index: number,
+	suggest_browse: boolean?,
+	date_picker: { year: number, month: number }?,
 	as_draft: boolean,
 	leave_unassigned: boolean,
 	phase: session.Phase,
@@ -36,6 +50,275 @@ export type TaskForm = {
 	partial_dod_pending: boolean?,
 	removed: boolean?,
 }
+
+local SUGGEST_FIELDS: { [string]: boolean } = {
+	labels = true,
+	assignees = true,
+	milestone = true,
+	dependencies = true,
+	parentTaskId = true,
+}
+
+local MULTI_SUGGEST_FIELDS: { [string]: boolean } = {
+	labels = true,
+	assignees = true,
+	dependencies = true,
+}
+
+local function is_suggest_field(key: string): boolean
+	return SUGGEST_FIELDS[key] == true
+end
+
+local function is_multi_suggest(key: string): boolean
+	return MULTI_SUGGEST_FIELDS[key] == true
+end
+
+local function utf16_offsets(text: string): ({ [number]: number }, number)
+	local bytes = { [0] = 1 }
+	local length = 0
+	for byte, code in utf8.codes(text) do
+		bytes[length] = byte
+		length += if code > 0xFFFF then 2 else 1
+	end
+	bytes[length] = #text + 1
+	return bytes, length
+end
+
+local function token_at_cursor(text: string, cursor: number, multi: boolean): (string, number, number, { [string]: boolean })
+	local _, total = utf16_offsets(text)
+	if not multi then
+		return data.trim(text), 0, total, {}
+	end
+	local clamped = math.clamp(cursor, 0, total)
+	local segs: { { start_u: number, end_u: number, raw: string } } = {}
+	local seg_start = 0
+	local units = 0
+	local buf = {}
+	for _, code in utf8.codes(text) do
+		local width = if code > 0xFFFF then 2 else 1
+		if code == 44 then -- ','
+			table.insert(segs, { start_u = seg_start, end_u = units, raw = table.concat(buf) })
+			table.clear(buf)
+			seg_start = units + 1
+		else
+			table.insert(buf, utf8.char(code))
+		end
+		units += width
+	end
+	table.insert(segs, { start_u = seg_start, end_u = units, raw = table.concat(buf) })
+	local active_idx = #segs
+	for i, seg in segs do
+		if clamped >= seg.start_u and clamped <= seg.end_u then
+			active_idx = i
+			break
+		end
+	end
+	local used: { [string]: boolean } = {}
+	for i, seg in segs do
+		if i ~= active_idx then
+			local trimmed = data.trim(seg.raw)
+			if trimmed ~= "" then
+				used[string.lower(trimmed)] = true
+			end
+		end
+	end
+	local active = segs[active_idx]
+	return data.trim(active.raw), active.start_u, active.end_u, used
+end
+
+local function is_exact_known(key: string, token: string, sources: SuggestSources): boolean
+	if token == "" then
+		return false
+	end
+	local needle = string.lower(token)
+	if key == "labels" then
+		for _, label in sources.labels do
+			if string.lower(label) == needle then return true end
+		end
+	elseif key == "assignees" then
+		local bare_n = string.gsub(needle, "^@", "")
+		for _, a in sources.assignees do
+			if string.lower(a) == needle or string.lower(string.gsub(a, "^@", "")) == bare_n then return true end
+		end
+	elseif key == "milestone" then
+		for _, ms in sources.milestones do
+			if string.lower(ms.id) == needle or string.lower(ms.title) == needle then return true end
+		end
+	elseif key == "dependencies" or key == "parentTaskId" then
+		for _, task in sources.tasks do
+			if string.lower(task.id) == needle then return true end
+		end
+	end
+	return false
+end
+
+local function apply_suggestion(draft: input.Draft, value: string, multi: boolean, append_token: boolean?)
+	if not multi then
+		draft.text = value
+		draft.cursor = input.length(value)
+		draft.anchor = nil
+		return
+	end
+	if append_token then
+		local trimmed = data.trim(draft.text)
+		local next_text = if trimmed == "" then value
+			elseif string.sub(trimmed, -1) == "," then (trimmed .. " " .. value)
+			else (trimmed .. ", " .. value)
+		draft.text = next_text
+		draft.cursor = input.length(next_text)
+		draft.anchor = nil
+		return
+	end
+	local _, start_u, end_u = token_at_cursor(draft.text, draft.cursor, true)
+	local bytes = utf16_offsets(draft.text)
+	local start_byte = bytes[start_u] or 1
+	local end_byte = bytes[end_u] or (#draft.text + 1)
+	local insertion = if start_u > 0 then (" " .. value) else value
+	draft.text = string.sub(draft.text, 1, start_byte - 1) .. insertion .. string.sub(draft.text, end_byte)
+	draft.cursor = start_u + input.length(insertion)
+	draft.anchor = nil
+end
+
+local function match_rank(needle: string, primary: string, secondary: string?): number?
+	if needle == "" then
+		return 0
+	end
+	local p = string.lower(primary)
+	local s = if secondary then string.lower(secondary) else nil
+	local p_pos = string.find(p, needle, 1, true)
+	local s_pos = if s then string.find(s, needle, 1, true) else nil
+	if p_pos == 1 or s_pos == 1 then
+		return 0
+	elseif p_pos or s_pos then
+		return 1
+	end
+	return nil
+end
+
+local function build_suggestions(key: string, draft: input.Draft, sources: SuggestSources, browse: boolean?): ({ Suggestion }, string, boolean)
+	local multi = is_multi_suggest(key)
+	local raw_query, _, _, used = token_at_cursor(draft.text, draft.cursor, multi)
+	local append_token = false
+	local query = raw_query
+	if browse and raw_query ~= "" and is_exact_known(key, raw_query, sources) then
+		query = ""
+		if multi then
+			used[string.lower(raw_query)] = true
+			append_token = true
+		end
+	end
+	local needle = string.lower(query)
+	local ranked: { { rank: number, item: Suggestion, order: number } } = {}
+	local order = 0
+	local function add(rank: number?, value: string, label: string, meta: string?)
+		if not rank then
+			return
+		end
+		order += 1
+		table.insert(ranked, { rank = rank, item = { value = value, label = label, meta = meta }, order = order })
+	end
+
+	if key == "labels" then
+		for _, label in sources.labels do
+			if not used[string.lower(label)] then
+				add(match_rank(needle, label, nil), label, label, nil)
+			end
+		end
+	elseif key == "assignees" then
+		local bare_needle = string.gsub(needle, "^@", "")
+		local bare_used: { [string]: boolean } = {}
+		for token in used do
+			bare_used[string.gsub(token, "^@", "")] = true
+		end
+		for _, assignee in sources.assignees do
+			local lower = string.lower(assignee)
+			local bare = string.gsub(assignee, "^@", "")
+			local bare_lower = string.lower(bare)
+			if not used[lower] and not bare_used[bare_lower] then
+				add(match_rank(bare_needle, bare, assignee), assignee, assignee, nil)
+			end
+		end
+	elseif key == "milestone" then
+		for _, ms in sources.milestones do
+			add(match_rank(needle, ms.title, ms.id), ms.id, ms.title, ms.id)
+		end
+	elseif key == "dependencies" or key == "parentTaskId" then
+		local excluded = if sources.exclude_task_id then string.lower(sources.exclude_task_id) else nil
+		for _, task in sources.tasks do
+			local tid = string.lower(task.id)
+			if tid ~= excluded and not used[tid] then
+				add(match_rank(needle, task.id, task.title), task.id, task.title, task.id .. " · " .. task.status)
+			end
+		end
+	end
+
+	table.sort(ranked, function(a, b)
+		if a.rank ~= b.rank then
+			return a.rank < b.rank
+		end
+		return a.order < b.order
+	end)
+	local out: { Suggestion } = {}
+	local limit = math.min(#ranked, 8)
+	for i = 1, limit do
+		table.insert(out, ranked[i].item)
+	end
+	return out, query, append_token
+end
+
+local function make_suggest_sources(
+	labels: { any },
+	assignees: { any },
+	milestones: { data.Milestone },
+	all_tasks: { data.Task },
+	completed_tasks: { data.Task }?,
+	exclude_task_id: string?
+): SuggestSources
+	local seen: { [string]: boolean } = {}
+	local tasks: { data.Task } = {}
+	local seen_l: { [string]: boolean } = {}
+	local out_labels: { string } = {}
+	local seen_a: { [string]: boolean } = {}
+	local out_assignees: { string } = {}
+	local function add_str(list: { string }, map: { [string]: boolean }, raw: any)
+		local v = if type(raw) == "string" then raw
+			elseif type(raw) == "table" and type(raw.value) == "string" then raw.value
+			else ""
+		v = data.trim(v)
+		if v == "" or string.sub(v, 1, 2) == "__" then
+			return
+		end
+		local k = string.lower(v)
+		if not map[k] then
+			map[k] = true
+			table.insert(list, v)
+		end
+	end
+	for _, raw in labels do add_str(out_labels, seen_l, raw) end
+	for _, raw in assignees do add_str(out_assignees, seen_a, raw) end
+	local function add_task(task: data.Task)
+		local k = string.lower(task.id)
+		if not seen[k] then
+			seen[k] = true
+			table.insert(tasks, task)
+			for _, l in task.labels or {} do add_str(out_labels, seen_l, l) end
+			for _, a in task.assignees or {} do add_str(out_assignees, seen_a, a) end
+		end
+	end
+	for _, task in all_tasks do add_task(task) end
+	if completed_tasks then
+		for _, task in completed_tasks do add_task(task) end
+	end
+	table.sort(out_labels)
+	table.sort(out_assignees)
+	return {
+		labels = out_labels,
+		assignees = out_assignees,
+		milestones = milestones,
+		tasks = tasks,
+		exclude_task_id = exclude_task_id,
+	}
+end
 
 local LIST_FIELD_KEYS = { "references", "documentation", "decisions", "modifiedFiles" }
 
@@ -150,6 +433,14 @@ local function replace_value(form: TaskForm, key: string, value: string)
 	end
 	form.select_open[key] = nil
 	form.select_active[key] = nil
+	if form.suggest_field == key then
+		form.suggest_field = nil
+		form.suggest_index = 1
+		form.suggest_browse = false
+	end
+	if key == "dueDate" then
+		form.date_picker = nil
+	end
 end
 
 local function checklist_texts_match(left: string, right: string): boolean
@@ -239,9 +530,14 @@ local function new_form(mode: "create" | "edit", status: string?, detail: Detail
 		fields = fields,
 		item_inputs = item_inputs,
 		focused = "title",
+		focused_id = nil,
 		more = false,
 		select_open = {},
 		select_active = {},
+		suggest_field = nil,
+		suggest_index = 1,
+		suggest_browse = false,
+		date_picker = nil,
 		as_draft = false,
 		leave_unassigned = false,
 		phase = "editing",
@@ -633,4 +929,10 @@ return {
 	create_options = create_options,
 	edit_options = edit_options,
 	takeover_revision = takeover_revision,
+	is_suggest_field = is_suggest_field,
+	is_multi_suggest = is_multi_suggest,
+	token_at_cursor = token_at_cursor,
+	apply_suggestion = apply_suggestion,
+	build_suggestions = build_suggestions,
+	make_suggest_sources = make_suggest_sources,
 }

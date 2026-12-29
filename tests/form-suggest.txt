@@ -1,0 +1,64 @@
+size 1280 760
+ready
+run "TMP=$(mktemp -d) && cd \"$TMP\" && git init -q && git config user.email t@e.com && git config user.name T && backlog init suggest-ui --defaults >/dev/null && backlog milestone add --due-date='2027-01-15' -- 'v1.0 Launch' >/dev/null && backlog milestone add --due-date='2027-02-15' -- 'Polish Pass' >/dev/null && backlog task create --status='To Do' --priority=high --type=feature --labels='core,ui,docs' --assignee='@Mihai' --milestone='m-0' -- 'Seed task' >/dev/null && backlog task create --status='In Progress' --priority=medium --type=bug --labels='backend,api' --assignee='@Alice' --milestone='m-1' -- 'Build auth flow' >/dev/null && backlog task create --status='To Do' --priority=low --type=chore --labels='tests' --assignee='@Bob' -- 'Write smoke tests' >/dev/null && git add . && git commit -qm init" done
+palette "Open Backlog Board"
+key Enter
+plugins expect "Seed task"
+key Enter
+plugins expect "Properties"
+key e
+plugins expect "Save changes"
+shot edit-open
+
+# Focus Dependencies
+click "[data-id*='field-dependencies'] [data-id$='dependencies']"
+expect-node "[data-role='backlog-suggest-list']"
+plugins expect "Build auth flow"
+shot suggest-deps
+
+# Escape closes dropdown without closing the form
+key Escape
+plugins expect "Save changes"
+
+# Type 'smoke' to filter dependencies and press Enter to accept
+type "smoke"
+plugins expect "Write smoke tests"
+key Enter
+plugins expect "Save changes"
+shot suggest-deps-picked
+
+# Focus Milestone
+click "[data-id*='field-milestone'] [data-id$='milestone']"
+expect-node "[data-role='backlog-suggest-list']"
+plugins expect "Polish Pass"
+shot suggest-milestone
+
+# Click outside via transparent backdrop to close Milestone dropdown
+click "[data-role='backlog-suggest-backdrop']"
+wait 400
+shot suggest-after-dismiss
+
+# Focus Labels and click a suggestion
+click "[data-id*='field-labels'] [data-id$='labels']"
+expect-node "[data-role='backlog-suggest-list']"
+plugins expect "backend"
+shot suggest-labels
+click "[data-role='backlog-suggest-item-active']"
+plugins expect "Save changes"
+
+# Focus Assignees
+click "[data-id*='field-assignees'] [data-id$='assignees']"
+expect-node "[data-role='backlog-suggest-list']"
+plugins expect "@Alice"
+shot suggest-assignees
+
+# Clicking outside closes dropdown and blurs input; clicking back in re-opens it
+click "[data-role='backlog-suggest-backdrop']"
+wait 400
+shot after-dismiss
+click "[data-id*='field-assignees'] [data-id$='assignees']"
+expect-node "[data-role='backlog-suggest-list']"
+plugins expect "@Alice"
+shot after-reopen
+key Escape
+wait 200

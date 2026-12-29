@@ -15,6 +15,18 @@ plugins expect "No milestone"
 plugins expect "Add archive actions to section details"
 shot lanes
 
+# Collapse and expand a lane
+click "[data-id*='lane-ms:m-0'] [data-id*='toggle']"
+shot lanes-collapsed
+click "[data-id*='lane-ms:m-0'] [data-id*='toggle']"
+plugins expect "Add archive actions to section details"
+
+# Narrow pane switches Lanes to compact status tabs too
+size 640 700
+expect-node "[data-role='backlog-status-tabs']"
+shot lanes-compact
+size 1280 760
+
 click "[data-id*='lanes-toggle']"
 plugins expect "Init repo"
 

@@ -896,4 +896,86 @@ do
 	assert(mt == "Release 2" and merr == nil and mlinks and #mlinks == 2 and mlinks[1] == "web" and mlinks[2] == "api")
 end
 
+-- Form field search & suggestions (labels, assignees, milestone, dependencies, parentTaskId)
+do
+	local sources = forms.make_suggest_sources(
+		{ "core", "ui", "backend", "docs" },
+		{ "@Mihai", "@Alice", "@Bob" },
+		{
+			{ id = "m-0", title = "v1.0 Launch", archived = false },
+			{ id = "m-1", title = "Polish Pass", archived = false },
+		},
+		{
+			{ id = "TASK-1", title = "Seed task", status = "To Do", labels = {}, assignees = {}, dependencies = {}, acceptanceCriteria = {}, definitionOfDone = {} },
+			{ id = "TASK-2", title = "Build auth", status = "In Progress", labels = {}, assignees = {}, dependencies = {}, acceptanceCriteria = {}, definitionOfDone = {} },
+			{ id = "TASK-3", title = "Ship docs", status = "Done", labels = {}, assignees = {}, dependencies = {}, acceptanceCriteria = {}, definitionOfDone = {} },
+		},
+		{
+			{ id = "TASK-3", title = "Ship docs", status = "Done", labels = {}, assignees = {}, dependencies = {}, acceptanceCriteria = {}, definitionOfDone = {} },
+			{ id = "TASK-4", title = "Archived setup", status = "Done", labels = {}, assignees = {}, dependencies = {}, acceptanceCriteria = {}, definitionOfDone = {} },
+		},
+		"TASK-1"
+	)
+	assert(#sources.tasks == 4, "make_suggest_sources should deduplicate tasks by id")
+
+	-- token_at_cursor on multi-value comma list
+	local q1, s1, e1, used1 = forms.token_at_cursor("core, ba, docs", 7, true)
+	assert(q1 == "ba" and s1 == 5 and e1 == 8 and used1.core and used1.docs and not used1.ba)
+
+	-- Labels excludes already used tokens and ranks prefix first
+	local ld = { text = "core, u", cursor = 7 }
+	local ls, lq = forms.build_suggestions("labels", ld, sources)
+	assert(lq == "u" and #ls == 1 and ls[1].value == "ui")
+	forms.apply_suggestion(ld, "ui", true)
+	assert(ld.text == "core, ui" and ld.cursor == 8)
+
+	-- Middle comma token replacement preserves surrounding tokens
+	local md = { text = "core, b, docs", cursor = 7 }
+	forms.apply_suggestion(md, "backend", true)
+	assert(md.text == "core, backend, docs")
+
+	-- Assignees matches with or without leading '@'
+	local ad = { text = "mi", cursor = 2 }
+	local as = forms.build_suggestions("assignees", ad, sources)
+	assert(#as == 1 and as[1].value == "@Mihai")
+	local ad2 = { text = "@al", cursor = 3 }
+	local as2 = forms.build_suggestions("assignees", ad2, sources)
+	assert(#as2 == 1 and as2[1].value == "@Alice")
+	forms.apply_suggestion(ad2, "@Alice", true)
+	assert(ad2.text == "@Alice")
+	local ad_bare = { text = "Mihai, ", cursor = 7 }
+	local as_bare = forms.build_suggestions("assignees", ad_bare, sources)
+	assert(#as_bare == 2 and as_bare[1].value == "@Alice" and as_bare[2].value == "@Bob")
+
+	-- Milestone matches by title or ID, replaces whole field
+	local msd = { text = "launch", cursor = 6 }
+	local mss = forms.build_suggestions("milestone", msd, sources)
+	assert(#mss == 1 and mss[1].value == "m-0" and mss[1].label == "v1.0 Launch")
+	forms.apply_suggestion(msd, "m-0", false)
+	assert(msd.text == "m-0" and msd.cursor == 3)
+
+	-- Dependencies excludes self (TASK-1) and already-entered TASK-2
+	local dd = { text = "TASK-2, ", cursor = 8 }
+	local ds = forms.build_suggestions("dependencies", dd, sources)
+	assert(#ds == 2 and ds[1].value == "TASK-3" and ds[2].value == "TASK-4")
+	forms.apply_suggestion(dd, "TASK-3", true)
+	assert(dd.text == "TASK-2, TASK-3")
+
+	-- Non-matching query returns empty list
+	local none, nq = forms.build_suggestions("milestone", { text = "nonexistent", cursor = 11 }, sources)
+	assert(#none == 0 and nq == "nonexistent")
+
+	-- Browse mode on untouched existing single-value field shows all milestones
+	local mbd = { text = "m-0", cursor = 3 }
+	local mbs, mbq, mbapp = forms.build_suggestions("milestone", mbd, sources, true)
+	assert(#mbs == 2 and mbq == "" and mbapp == false)
+
+	-- Browse mode on untouched existing multi-value field hides already-set tokens and appends on pick
+	local lbd = { text = "core, ui", cursor = 8 }
+	local lbs, lbq, lbapp = forms.build_suggestions("labels", lbd, sources, true)
+	assert(#lbs == 2 and lbq == "" and lbapp == true and lbs[1].value == "backend")
+	forms.apply_suggestion(lbd, lbs[1].value, true, lbapp)
+	assert(lbd.text == "core, ui, backend")
+end
+
 return true
